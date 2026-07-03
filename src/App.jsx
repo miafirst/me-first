@@ -11,7 +11,6 @@ async function storageGet(key) {
       return result && result.value != null ? JSON.parse(result.value) : null;
     } catch { /* key not found or parse error */ }
   }
-  // localStorage fallback (works outside artifact sandbox)
   try {
     const v = localStorage.getItem(key);
     return v != null ? JSON.parse(v) : null;
@@ -54,14 +53,27 @@ const WISH_CATS  = ["Fashion","Beauty","Tech","Travel","Home","Wellness","Other"
 const DEFAULT_SPEND_CATS = ["Groceries","Transport","Dining","Beauty","Home","Entertainment","Clothing","Health","Travel","Other"];
 const TRANSACTION_TYPES  = ["Expense","Transfer to Savings","Investment"];
 
+// FIX #11 (minor): the €/day savings assumption lives in ONE place now
+const SAVE_RATE = 15;
+
+// FIX #9: buckets now have a `kind` — "savings" and "investment" buckets fill
+// from transaction TYPE (transfers / investments), not from spending categories.
 const DEFAULT_BUDGET = [
-  { id:1, label:"Savings",        pct:20, color:T.sage,  cats:[] },
-  { id:2, label:"Home & Bills",   pct:30, color:T.sand,  cats:["Home"] },
-  { id:3, label:"Transport",      pct:10, color:T.clay,  cats:["Transport"] },
-  { id:4, label:"Groceries",      pct:15, color:T.mist,  cats:["Groceries"] },
-  { id:5, label:"Personal & Fun", pct:15, color:T.blush, cats:["Beauty","Entertainment","Clothing","Dining"] },
-  { id:6, label:"Investments",    pct:10, color:T.teal,  cats:[] },
+  { id:1, label:"Savings",        pct:20, color:T.sage,  cats:[], kind:"savings"    },
+  { id:2, label:"Home & Bills",   pct:30, color:T.sand,  cats:["Home"],      kind:"spending" },
+  { id:3, label:"Transport",      pct:10, color:T.clay,  cats:["Transport"], kind:"spending" },
+  { id:4, label:"Groceries",      pct:15, color:T.mist,  cats:["Groceries"], kind:"spending" },
+  { id:5, label:"Personal & Fun", pct:15, color:T.blush, cats:["Beauty","Entertainment","Clothing","Dining"], kind:"spending" },
+  { id:6, label:"Investments",    pct:10, color:T.teal,  cats:[], kind:"investment" },
 ];
+
+// FIX #9: migrate budgets saved before `kind` existed
+function migrateBudget(bud) {
+  return bud.map(b => ({
+    ...b,
+    kind: b.kind || (b.label === "Savings" ? "savings" : b.label === "Investments" ? "investment" : "spending"),
+  }));
+}
 
 const QUIZ_Q = [
   { q:"Will you use this at least once a week?", w: 3 },
@@ -73,34 +85,86 @@ const QUIZ_Q = [
 
 const fmt = n => "€" + Number(n||0).toLocaleString("en", {minimumFractionDigits:0,maximumFractionDigits:0});
 
-// FIX #1: getNextPayday — cap dayOfMonth BEFORE constructing Date to avoid JS overflow
+// ─── Dates ────────────────────────────────────────────────────────────────────
+// FIX #1: NEVER use toISOString() for calendar dates — it converts to UTC and
+// shifts the day backwards in UTC+ timezones (Tallinn = UTC+2/+3).
+// These two helpers are the only way dates cross the string<->Date boundary.
+function toLocalISO(d) {
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+}
+function localDate(str) {
+  return new Date(str + "T00:00:00"); // parse as LOCAL midnight, not UTC midnight
+}
+function todayLocalISO() {
+  return toLocalISO(new Date());
+}
+
+// Payday for a given (year, month) — day capped to month length, weekend-shifted
+// to the previous Friday. month may be out of range (e.g. 13, -1); it normalizes.
+function paydayForMonth(year, month, dayOfMonth) {
+  const y = year + Math.floor(month / 12);
+  const m = ((month % 12) + 12) % 12;
+  const lastDay = new Date(y, m + 1, 0).getDate();
+  const d = new Date(y, m, Math.min(dayOfMonth, lastDay)); // cap BEFORE constructing
+  if (d.getDay() === 6) d.setDate(d.getDate() - 1); // Sat → Fri
+  if (d.getDay() === 0) d.setDate(d.getDate() - 2); // Sun → Fri
+  return d;
+}
+
+// FIX #7: keep walking forward until a payday >= today is found. The weekend
+// shift can pull day 1–2 of next month back before today; offset<=2 covers it.
 function getNextPayday(dayOfMonth) {
   const today = new Date(); today.setHours(0,0,0,0);
-  for (let offset = 0; offset <= 1; offset++) {
-    const rawMonth = today.getMonth() + offset;
-    const year = today.getFullYear() + Math.floor(rawMonth / 12);
-    const month = rawMonth % 12;
-    const lastDay = new Date(year, month + 1, 0).getDate(); // last day of that month
-    const safeDay = Math.min(dayOfMonth, lastDay);          // cap BEFORE constructing
-    const d = new Date(year, month, safeDay);
-    if (d.getDay() === 6) d.setDate(d.getDate()-1);
-    if (d.getDay() === 0) d.setDate(d.getDate()-2);
-    if (d >= today) return d.toISOString().split("T")[0];
+  for (let offset = 0; offset <= 2; offset++) {
+    const d = paydayForMonth(today.getFullYear(), today.getMonth() + offset, dayOfMonth);
+    if (d >= today) return toLocalISO(d); // FIX #1: local serialization
   }
-  const rawMonth = today.getMonth() + 1;
-  const year = today.getFullYear() + Math.floor(rawMonth / 12);
-  const month = rawMonth % 12;
-  const lastDay = new Date(year, month + 1, 0).getDate();
-  const safeDay = Math.min(dayOfMonth, lastDay);
-  const d = new Date(year, month, safeDay);
-  if (d.getDay() === 6) d.setDate(d.getDate()-1);
-  if (d.getDay() === 0) d.setDate(d.getDate()-2);
-  return d.toISOString().split("T")[0];
+  return toLocalISO(paydayForMonth(today.getFullYear(), today.getMonth() + 2, dayOfMonth));
+}
+
+// FIX #2: half-open payday-to-payday periods: [payday_n, payday_n+1).
+// Every transaction lands in EXACTLY one period; a transaction dated on payday
+// belongs to the new period that starts that day.
+function getPayPeriods(spending, paydayDay) {
+  const today = new Date(); today.setHours(0,0,0,0);
+  const y = today.getFullYear(), m = today.getMonth();
+  let k = 0;
+  while (paydayForMonth(y, m + k, paydayDay) < today && k < 3) k++;
+  const bounds = [];
+  for (let i = k - 6; i <= k; i++) bounds.push(paydayForMonth(y, m + i, paydayDay));
+  const periods = [];
+  for (let i = bounds.length - 1; i >= 1; i--) {
+    const start = bounds[i-1], end = bounds[i];
+    const endDisp = new Date(end); endDisp.setDate(endDisp.getDate() - 1); // inclusive label
+    periods.push({
+      label: start.toLocaleDateString("en-GB",{day:"numeric",month:"short"}) + " – " + endDisp.toLocaleDateString("en-GB",{day:"numeric",month:"short"}),
+      start, end,
+      items: spending.filter(s => {
+        const d = localDate(s.date);
+        return d >= start && d < end; // half-open: no double-counting
+      }),
+    });
+  }
+  return periods; // periods[0] = current period
 }
 
 function getCatColor(cat, budget) {
   const bucket = budget.find(b=>(b.cats||[]).includes(cat));
   return bucket ? bucket.color : T.sand;
+}
+
+// FIX #9 + #10: one source of truth for how much a bucket has "used".
+// savings/investment buckets count by transaction TYPE; spending buckets count
+// category expenses PLUS the monthly recurring bills mapped to their categories.
+function bucketActual(b, items, recurring) {
+  if (b.kind === "savings")
+    return items.filter(s=>s.type==="Transfer to Savings").reduce((a,x)=>a+x.amount,0);
+  if (b.kind === "investment")
+    return items.filter(s=>s.type==="Investment").reduce((a,x)=>a+x.amount,0);
+  const cats = b.cats || [];
+  const spent = items.filter(s=>cats.includes(s.category)&&(s.type==="Expense"||!s.type)).reduce((a,x)=>a+x.amount,0);
+  const rec = recurring.filter(r=>cats.includes(r.category)).reduce((a,x)=>a+x.amount,0);
+  return spent + rec;
 }
 
 function impulseScore(days, quiz) {
@@ -112,37 +176,6 @@ function impulseLabel(score) {
   if (score<55) return {text:"Think it over", color:"#c4a060", bg:"#c4a06022"};
   if (score<75) return {text:"Getting there", color:"#8aab7a", bg:"#8aab7a22"};
   return              {text:"You deserve it", color:T.sage,    bg:T.sage+"22"};
-}
-
-// FIX #2: getPayPeriods — make end boundary INCLUSIVE by bumping end by 1ms
-// so transactions on exact payday date are not lost between periods
-// Parse a YYYY-MM-DD date string as LOCAL midnight (not UTC midnight)
-// This prevents dates shifting a day backwards in UTC+ timezones
-function localDate(str) {
-  return new Date(str + "T00:00:00");
-}
-
-function getPayPeriods(spending, nextPayday) {
-  const pd = localDate(nextPayday); // FIX: local midnight, not UTC
-  const periods = [];
-  let end = new Date(pd);
-  for (let i=0; i<6; i++) {
-    const start = new Date(end); start.setMonth(start.getMonth()-1);
-    periods.push({start:new Date(start), end:new Date(end)});
-    end = new Date(start);
-  }
-  return periods.map(p => {
-    // Inclusive end: treat end date as end-of-day by using < next-day
-    const endInclusive = new Date(p.end); endInclusive.setDate(endInclusive.getDate()+1);
-    return {
-      label: p.start.toLocaleDateString("en-GB",{day:"numeric",month:"short"}) + " – " + p.end.toLocaleDateString("en-GB",{day:"numeric",month:"short"}),
-      start: p.start, end: p.end,
-      items: spending.filter(s => {
-        const d = localDate(s.date); // FIX: local midnight, not UTC
-        return d >= p.start && d < endInclusive;
-      }),
-    };
-  });
 }
 
 const CAT_EMOJI = {
@@ -158,9 +191,15 @@ const Label = ({children,style}) => (
 );
 const Field = ({label,children}) => <div style={{display:"grid",gap:4}}>{label&&<Label>{label}</Label>}{children}</div>;
 
+// FIX #12 (minor): clearing the field no longer snaps back to "0" while typing.
+// We only re-sync local text from the value prop when they genuinely disagree.
 function NumInput({value,onChange,style,...rest}) {
   const [local,setLocal] = useState(String(value??""));
-  useEffect(()=>{setLocal(String(value??""));},[value]);
+  useEffect(()=>{
+    const n = parseFloat(local);
+    const same = (!isNaN(n) && n === value) || (local === "" && (value === 0 || value == null));
+    if (!same) setLocal(String(value??""));
+  },[value]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <input {...rest} inputMode="decimal" value={local}
       onChange={e=>{
@@ -169,6 +208,7 @@ function NumInput({value,onChange,style,...rest}) {
         if(!isNaN(n)) onChange(n);
         else if(e.target.value===""||e.target.value==="-") onChange(0);
       }}
+      onBlur={()=>{ if(local===""||local==="-") setLocal(String(value??"")); }}
       style={{fontFamily:T.sans,fontSize:16,border:`1.5px solid ${T.border}`,borderRadius:10,padding:"11px 14px",background:T.cream,color:T.ink,outline:"none",width:"100%",WebkitAppearance:"none",...style}}
     />
   );
@@ -197,7 +237,7 @@ const Card = ({style,children,onClick}) => (
 );
 const Bar = ({pct,color=T.sand,style}) => (
   <div style={{height:6,borderRadius:100,background:T.paper,overflow:"hidden",...style}}>
-    <div style={{height:"100%",width:`${Math.min(pct||0,100)}%`,background:color,borderRadius:100,transition:"width 0.7s ease"}}/>
+    <div style={{height:"100%",width:`${Math.min(Math.max(pct||0,0),100)}%`,background:color,borderRadius:100,transition:"width 0.7s ease"}}/>
   </div>
 );
 const Pill = ({children,color,bg}) => (
@@ -213,8 +253,10 @@ const TypeBadge = ({type}) => {
   return <Pill color={s.color} bg={s.bg}>{s.label}</Pill>;
 };
 
-const Icon = ({name,size=22,color="currentColor",strokeWidth=1.4}) => {
-  const s={width:size,height:size,display:"block"};
+// FIX #4: Icon now accepts and applies a `style` prop — rotated chevrons
+// (period navigator, settings accordion) actually rotate.
+const Icon = ({name,size=22,color="currentColor",strokeWidth=1.4,style}) => {
+  const s={width:size,height:size,display:"block",...style};
   const paths={
     home:    <><path d="M3 10.5L12 3l9 7.5V21a1 1 0 01-1 1H15v-5h-6v5H4a1 1 0 01-1-1V10.5z" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinejoin="round"/></>,
     spending:<><circle cx="12" cy="12" r="9" fill="none" stroke={color} strokeWidth={strokeWidth}/><path d="M12 6v2m0 8v2M9 9.5h4.5a1.5 1.5 0 010 3h-3a1.5 1.5 0 000 3H15" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round"/></>,
@@ -371,7 +413,9 @@ export default function MeFirst() {
   const [newCatName,     setNewCatName]     = useState("");
   const [toast,          setToast]          = useState({visible:false,message:""});
 
-  const today = new Date().toISOString().split("T")[0];
+  // FIX #1: local-timezone "today" — toISOString() gave yesterday's date
+  // between midnight and 03:00 in Tallinn
+  const today = todayLocalISO();
   const freshSpend = useCallback(() => ({name:"",category:"Groceries",amount:"",date:today,type:"Expense",goalId:""}), [today]);
   const [draftSpend,  setDraftSpend]  = useState(freshSpend());
   const [draftWish,   setDraftWish]   = useState({name:"",price:"",category:"Fashion"});
@@ -386,7 +430,6 @@ export default function MeFirst() {
   // ── Persistence: load from storage on mount ──
   useEffect(()=>{
     let cancelled = false;
-    // Safety net: if storage takes >2s (or fails entirely), show the app anyway
     const fallbackTimer = setTimeout(() => { if (!cancelled) setReady(true); }, 2000);
     async function loadAll() {
       try {
@@ -410,7 +453,7 @@ export default function MeFirst() {
         if (wl     != null) setWishlist(wl);
         if (sp     != null) setSpending(sp);
         if (rec    != null) setRecurring(rec);
-        if (bud    != null) setBudget(bud);
+        if (bud    != null) setBudget(migrateBudget(bud)); // FIX #9: migrate old saved budgets
       } catch(e) {
         console.warn("Storage load failed:", e);
       } finally {
@@ -433,74 +476,150 @@ export default function MeFirst() {
   useEffect(()=>{ if(ready) storageSet("mf:budget",    budget);       },[budget,      ready]);
 
   // ── Computed ──
-  // FIX: parse as LOCAL midnight — new Date("YYYY-MM-DD") parses UTC midnight,
-  // which in UTC+ zones shifts the date backwards by hours, showing the wrong day
   const payday      = localDate(nextPayday);
   const todayMidnight = new Date(); todayMidnight.setHours(0,0,0,0);
-  const daysLeft    = Math.max(Math.ceil((payday - todayMidnight) / 86400000), 0);
-  const periods     = getPayPeriods(spending,nextPayday);
-  const curPeriod   = periods[periodIdx]||{items:spending,label:"All time"};
-  const periodItems = curPeriod.items.filter(s=>s.type==="Expense"||!s.type);
-  const periodSpend = periodItems.reduce((a,b)=>a+b.amount,0);
+  // FIX #13 (minor): round, not ceil — ceil was off by one across DST changes
+  const daysLeft    = Math.max(Math.round((payday - todayMidnight) / 86400000), 0);
+
+  // FIX #2: periods anchored payday→payday, half-open
+  const periods     = getPayPeriods(spending, paydayDay);
+  // Home / reality check / budget ALWAYS use the current period —
+  // browsing an old period on the Spending tab no longer changes them
+  const nowPeriod   = periods[0] || {items:spending, label:"current period"};
+  const curPeriod   = periods[periodIdx] || nowPeriod;
+
+  const sumExpenses = items => items.filter(s=>s.type==="Expense"||!s.type).reduce((a,b)=>a+b.amount,0);
+  const sumOutflow  = items => items.reduce((a,b)=>a+b.amount,0); // expenses + transfers + investments
+
   const recurringTotal = recurring.reduce((a,r)=>a+r.amount,0);
   const freeToSpend = monthlyPay - recurringTotal;
-  const remaining   = freeToSpend - periodSpend;
-  const spentByCat  = periodItems.reduce((acc,s)=>{acc[s.category]=(acc[s.category]||0)+s.amount;return acc;},{});
-  const maxCat      = Math.max(...Object.values(spentByCat),1);
+
+  // FIX #8: transfers & investments now reduce "left to spend" — money moved
+  // to savings is money you no longer have available. Pay yourself first.
+  const nowOutflow  = sumOutflow(nowPeriod.items);
+  const nowSaved    = nowPeriod.items.filter(s=>s.type==="Transfer to Savings"||s.type==="Investment").reduce((a,b)=>a+b.amount,0);
+  const remaining   = freeToSpend - nowOutflow;
+
+  // Spending tab (browsable periods)
+  const periodExpenseItems = curPeriod.items.filter(s=>s.type==="Expense"||!s.type);
+  const periodSpend   = sumExpenses(curPeriod.items);
+  const periodOutflow = sumOutflow(curPeriod.items);
+  const periodSaved   = periodOutflow - periodSpend;
+  const spentByCat    = periodExpenseItems.reduce((acc,s)=>{acc[s.category]=(acc[s.category]||0)+s.amount;return acc;},{});
+  const maxCat        = Math.max(...Object.values(spentByCat),1);
+
+  // Home tab (always current period)
+  const nowExpenseItems = nowPeriod.items.filter(s=>s.type==="Expense"||!s.type);
+  const nowSpend        = sumExpenses(nowPeriod.items);
+  const nowSpentByCat   = nowExpenseItems.reduce((acc,s)=>{acc[s.category]=(acc[s.category]||0)+s.amount;return acc;},{});
+  const nowMaxCat       = Math.max(...Object.values(nowSpentByCat),1);
+
+  // ── Goal helpers (FIX #3) ──
+  function applyGoalDelta(goalId, delta) {
+    if (!goalId) return;
+    setGoals(g=>g.map(x=>x.id===parseInt(goalId)?{...x,current:Math.max(0, x.current+delta)}:x));
+  }
+
+  // FIX #3: single delete path that REVERSES goal contributions —
+  // deleting a €200 transfer now removes €200 from the goal too
+  function deleteSpendById(id) {
+    const tx = spending.find(x=>x.id===id);
+    if (tx && (tx.type==="Transfer to Savings"||tx.type==="Investment") && tx.goalId) {
+      applyGoalDelta(tx.goalId, -tx.amount);
+    }
+    setSpending(s=>s.filter(x=>x.id!==id));
+  }
 
   // ── Financial Actions ──
-
-  // FIX #3: Validate amount is a positive number (blocks negatives)
   function addSpend() {
     const amt = parseFloat(draftSpend.amount);
-    if (!amt || amt <= 0) return; // blocks 0, negatives, empty
+    if (!amt || amt <= 0) { showToast("Enter an amount above zero"); return; }
     const name = draftSpend.name.trim() || draftSpend.category;
     const entry = {id:Date.now(),...draftSpend,name,amount:amt};
     setSpending(s=>[...s,entry]);
-    if (entry.type==="Transfer to Savings" && entry.goalId) {
-      setGoals(g=>g.map(x=>x.id===parseInt(entry.goalId)?{...x,current:x.current+entry.amount}:x));
-    }
-    if (entry.type==="Investment" && entry.goalId) {
-      setGoals(g=>g.map(x=>x.id===parseInt(entry.goalId)?{...x,current:x.current+entry.amount}:x));
+    if ((entry.type==="Transfer to Savings"||entry.type==="Investment") && entry.goalId) {
+      applyGoalDelta(entry.goalId, entry.amount);
     }
     setDraftSpend(freshSpend());
     setSheet(null); showToast("Saved ✓");
   }
 
+  // FIX #3 + #5: editing a transfer adjusts the goal by the difference,
+  // and edited amounts are validated as positive
   function saveSpend() {
-    setSpending(s=>s.map(x=>x.id===editSpend.id?editSpend:x));
+    const amt = parseFloat(editSpend.amount);
+    if (!amt || amt <= 0) { showToast("Amount must be above zero"); return; }
+    const orig = spending.find(x=>x.id===editSpend.id);
+    const updated = {...editSpend, amount:amt};
+    if (orig && (orig.type==="Transfer to Savings"||orig.type==="Investment") && orig.goalId) {
+      applyGoalDelta(orig.goalId, amt - orig.amount);
+    }
+    setSpending(s=>s.map(x=>x.id===updated.id?updated:x));
     setEditSpend(null); setSheet(null); showToast("Updated ✓");
   }
 
-  // FIX #4: Validate positive price in addWish
   function addWish() {
     const price = parseFloat(draftWish.price);
-    if (!draftWish.name || !price || price <= 0) return;
+    if (!draftWish.name || !price || price <= 0) { showToast("Add a name and price above zero"); return; }
     setWishlist(w=>[...w,{id:Date.now(),...draftWish,price,daysWanted:0,quizScore:null,savedAnswers:{}}]);
     setDraftWish({name:"",price:"",category:"Fashion"}); setSheet(null); showToast("Added to wishlist ✓");
   }
 
+  // FIX #5: goals validated — target must be positive, starting amount non-negative
   function addGoal() {
-    if (!draftGoal.name||!draftGoal.target) return;
-    setGoals(g=>[...g,{id:Date.now(),name:draftGoal.name,target:parseFloat(draftGoal.target),current:parseFloat(draftGoal.current)||0}]);
+    const target = parseFloat(draftGoal.target);
+    const current = parseFloat(draftGoal.current)||0;
+    if (!draftGoal.name || !target || target <= 0) { showToast("Add a name and target above zero"); return; }
+    if (current < 0) { showToast("Saved amount can't be negative"); return; }
+    setGoals(g=>[...g,{id:Date.now(),name:draftGoal.name,target,current}]);
     setDraftGoal({name:"",target:"",current:""}); setSheet(null); showToast("Goal created ✓");
   }
-  function saveGoal() { setGoals(g=>g.map(x=>x.id===editGoal.id?editGoal:x)); setEditGoal(null); setSheet(null); showToast("Goal updated ✓"); }
+  function saveGoal() {
+    const target = parseFloat(editGoal.target);
+    const current = parseFloat(editGoal.current);
+    if (!editGoal.name || !target || target <= 0 || isNaN(current) || current < 0) {
+      showToast("Check the name and amounts"); return;
+    }
+    setGoals(g=>g.map(x=>x.id===editGoal.id?{...editGoal,target,current}:x));
+    setEditGoal(null); setSheet(null); showToast("Goal updated ✓");
+  }
   function deleteGoal() { setGoals(g=>g.filter(x=>x.id!==editGoal.id)); setEditGoal(null); setSheet(null); showToast("Goal deleted"); }
 
+  // FIX #5: recurring amounts validated as positive — a negative recurring
+  // expense used to silently INCREASE free-to-spend
   function addRecurring() {
-    if (!draftRecurr.name||!draftRecurr.amount) return;
-    setRecurring(r=>[...r,{id:Date.now(),...draftRecurr,amount:parseFloat(draftRecurr.amount)}]);
+    const amt = parseFloat(draftRecurr.amount);
+    if (!draftRecurr.name || !amt || amt <= 0) { showToast("Add a name and amount above zero"); return; }
+    setRecurring(r=>[...r,{id:Date.now(),...draftRecurr,amount:amt}]);
     setDraftRecurr({name:"",category:spendCats[0]||"Other",amount:"",dayOfMonth:1});
     setSettingsPage("spending"); setSheet("settings"); showToast("Recurring added ✓");
   }
-  function saveRecurring() { setRecurring(r=>r.map(x=>x.id===editRecurr.id?editRecurr:x)); setEditRecurr(null); setSettingsPage("spending"); setSheet("settings"); showToast("Updated ✓"); }
+  function saveRecurring() {
+    const amt = parseFloat(editRecurr.amount);
+    if (!editRecurr.name || !amt || amt <= 0) { showToast("Amount must be above zero"); return; }
+    setRecurring(r=>r.map(x=>x.id===editRecurr.id?{...editRecurr,amount:amt}:x));
+    setEditRecurr(null); setSettingsPage("spending"); setSheet("settings"); showToast("Updated ✓");
+  }
   function deleteRecurring() { setRecurring(r=>r.filter(x=>x.id!==editRecurr.id)); setEditRecurr(null); setSettingsPage("spending"); setSheet("settings"); showToast("Deleted"); }
 
   function addSpendCat() {
     const name = newCatName.trim();
     if (!name||spendCats.includes(name)) return;
     setSpendCats(c=>[...c,name]); setNewCatName("");
+  }
+
+  // FIX #6: deleting a category that's in use is blocked (would leave ghost
+  // categories on transactions/recurring); unused ones are also cleaned out
+  // of budget bucket assignments
+  function removeSpendCat(cat) {
+    const usedBy = [];
+    if (spending.some(s=>s.category===cat))  usedBy.push("transactions");
+    if (recurring.some(r=>r.category===cat)) usedBy.push("recurring bills");
+    if (wishlist.some(w=>w.category===cat))  usedBy.push("wishlist items");
+    if (usedBy.length) { showToast(`"${cat}" is used by ${usedBy.join(" & ")}`); return; }
+    setSpendCats(c=>c.filter(x=>x!==cat));
+    setBudget(bg=>bg.map(b=>({...b,cats:(b.cats||[]).filter(c=>c!==cat)})));
+    showToast("Category removed");
   }
 
   function submitQuiz() {
@@ -511,16 +630,13 @@ export default function MeFirst() {
     setQuizItem(null); setQuizAns({});
   }
 
-  // FIX #5: clearAllData resets ALL state including stale edit refs
   function clearAllData() {
     setGoals([]); setWishlist([]); setSpending([]); setRecurring([]);
     setBudget(DEFAULT_BUDGET); setSpendCats(DEFAULT_SPEND_CATS);
     setMonthlyPay(0); setMonthlyHours(160); setPaydayDay(6);
-    // Reset all edit/UI state to prevent stale data
     setEditGoal(null); setEditSpend(null); setEditRecurr(null);
     setQuizItem(null); setQuizAns({});
     setPeriodIdx(0); setExpandedBucket(null);
-    // Clear persisted storage
     ["mf:goals","mf:wishlist","mf:spending","mf:recurring","mf:budget",
      "mf:pay","mf:hours","mf:paydayday","mf:spendcats"].forEach(k=>storageDelete(k));
     setConfirmClear(false); setSheet(null);
@@ -539,8 +655,6 @@ export default function MeFirst() {
     {id:"savings", label:"Savings", icon:"savings"  },
     {id:"wishlist",label:"Wishlist",icon:"wishlist" },
   ];
-
-  const freeRatio = freeToSpend/monthlyPay;
 
   return (
     <div style={{fontFamily:T.serif,background:T.cream,minHeight:"100dvh",paddingBottom:72,color:T.ink}}>
@@ -594,9 +708,14 @@ export default function MeFirst() {
                     <span style={{opacity:0.45}}>left to spend </span>
                     <span style={{color:remaining>=0?"#a8d4a0":"#d4a0a0",fontWeight:500}}>{fmt(remaining)}</span>
                   </div>
+                  {nowSaved>0 && (
+                    <div style={{marginTop:3,fontFamily:T.sans,fontSize:11,opacity:0.45}}>
+                      incl. <span style={{color:"#a8d4a0"}}>{fmt(nowSaved)}</span> set aside 🌿
+                    </div>
+                  )}
                   <div style={{marginTop:4,fontFamily:T.sans,fontSize:11,opacity:0.35}}>
-                    if you save €15/day<br/>
-                    <span style={{color:"#a8d4a0"}}>+{fmt(15*daysLeft)} by payday</span>
+                    if you save €{SAVE_RATE}/day<br/>
+                    <span style={{color:"#a8d4a0"}}>+{fmt(SAVE_RATE*daysLeft)} by payday</span>
                   </div>
                 </div>
               </div>
@@ -626,15 +745,15 @@ export default function MeFirst() {
 
             <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:4}}>
               <div style={{fontStyle:"italic",fontSize:18}}>This Period</div>
-              <span style={{fontFamily:T.sans,fontSize:18,fontWeight:500,color:T.clay}}>{fmt(periodSpend)}</span>
+              <span style={{fontFamily:T.sans,fontSize:18,fontWeight:500,color:T.clay}}>{fmt(nowSpend)}</span>
             </div>
             <Card>
-              {Object.entries(spentByCat).sort((a,b)=>b[1]-a[1]).slice(0,4).map(([cat,amt])=>(
+              {Object.entries(nowSpentByCat).sort((a,b)=>b[1]-a[1]).slice(0,4).map(([cat,amt])=>(
                 <div key={cat} style={{marginBottom:12}}>
                   <div style={{display:"flex",justifyContent:"space-between",fontFamily:T.sans,fontSize:13,marginBottom:5}}>
                     <span style={{color:getCatColor(cat,budget),fontWeight:500}}>{cat}</span><span style={{fontWeight:500}}>{fmt(amt)}</span>
                   </div>
-                  <Bar pct={amt/maxCat*100} color={getCatColor(cat,budget)}/>
+                  <Bar pct={amt/nowMaxCat*100} color={getCatColor(cat,budget)}/>
                 </div>
               ))}
               <Btn variant="outline" style={{width:"100%",marginTop:6}} onClick={()=>setTab("spending")}>View full spending log</Btn>
@@ -679,14 +798,19 @@ export default function MeFirst() {
                 <div style={{textAlign:"center"}}>
                   <div style={{fontFamily:T.sans,fontSize:12,color:T.inkLight}}>{curPeriod.label}</div>
                   <div style={{fontSize:24,fontWeight:300,fontStyle:"italic"}}>{fmt(periodSpend)}</div>
+                  {periodSaved>0 && (
+                    <div style={{fontFamily:T.sans,fontSize:11,color:T.sage}}>+ {fmt(periodSaved)} to savings &amp; investments</div>
+                  )}
                 </div>
                 <button onClick={()=>setPeriodIdx(i=>Math.max(i-1,0))} style={{background:"none",border:"none",cursor:"pointer",padding:6,opacity:periodIdx<=0?0.3:1}}>
                   <Icon name="chevron" size={18} color={T.ink} strokeWidth={1.5}/>
                 </button>
               </div>
-              <Bar pct={freeToSpend>0?periodSpend/freeToSpend*100:0} color={periodSpend>freeToSpend?T.clay:T.sand} style={{marginTop:8}}/>
+              <Bar pct={freeToSpend>0?periodOutflow/freeToSpend*100:0} color={periodOutflow>freeToSpend?T.clay:T.sand} style={{marginTop:8}}/>
               <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,textAlign:"center",marginTop:5}}>
-                {remaining>=0?`${fmt(remaining)} free to spend · ${fmt(recurringTotal)} reserved for bills`:`${fmt(Math.abs(remaining))} over your free budget`}
+                {periodIdx===0
+                  ? (remaining>=0?`${fmt(remaining)} free to spend · ${fmt(recurringTotal)} reserved for bills`:`${fmt(Math.abs(remaining))} over your free budget`)
+                  : `${fmt(periodOutflow)} total out this period`}
               </div>
             </Card>
 
@@ -697,7 +821,7 @@ export default function MeFirst() {
                     <Icon name="repeat" size={16} color={T.clay}/>
                     <Label style={{marginBottom:0,color:T.clay}}>Recurring this month</Label>
                   </div>
-                  <button onClick={()=>setSheet("settings")} style={{background:"none",border:"none",cursor:"pointer",fontFamily:T.sans,fontSize:11,color:T.inkLight}}>Manage</button>
+                  <button onClick={()=>{setSettingsPage("spending");setSheet("settings");}} style={{background:"none",border:"none",cursor:"pointer",fontFamily:T.sans,fontSize:11,color:T.inkLight}}>Manage</button>
                 </div>
                 {recurring.map(r=>(
                   <div key={r.id} style={{display:"flex",justifyContent:"space-between",marginBottom:8,fontFamily:T.sans,fontSize:13}}>
@@ -713,7 +837,7 @@ export default function MeFirst() {
             )}
 
             {recurring.length===0 && spending.length>0 && (
-              <button onClick={()=>setSheet("settings")} style={{background:"none",border:`1.5px dashed ${T.border}`,borderRadius:14,padding:"12px 16px",cursor:"pointer",display:"flex",gap:10,alignItems:"center",width:"100%",textAlign:"left"}}>
+              <button onClick={()=>{setSettingsPage("spending");setSheet("settings");}} style={{background:"none",border:`1.5px dashed ${T.border}`,borderRadius:14,padding:"12px 16px",cursor:"pointer",display:"flex",gap:10,alignItems:"center",width:"100%",textAlign:"left"}}>
                 <Icon name="repeat" size={16} color={T.inkLight}/>
                 <span style={{fontFamily:T.sans,fontSize:13,color:T.inkLight,flex:1}}>Add recurring bills like rent or subscriptions</span>
                 <Icon name="chevron" size={16} color={T.inkLight}/>
@@ -742,7 +866,7 @@ export default function MeFirst() {
                   return (
                   <SwipeableRow key={s.id} hintOnMount={idx===0}
                     onEdit={()=>{setEditSpend({...s});setSheet("editSpend");}}
-                    onDelete={()=>setSpending(sp=>sp.filter(x=>x.id!==s.id))}
+                    onDelete={()=>{deleteSpendById(s.id);showToast("Deleted");}}
                   >
                     <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",background:T.white,padding:"12px 14px",boxShadow:`0 1px 8px rgba(70,49,38,0.06)`}}>
                       <div style={{display:"flex",gap:12,alignItems:"center",flex:1}}>
@@ -819,7 +943,7 @@ export default function MeFirst() {
             )}
             {goals.map(g=>{
               const pct=Math.min(g.current/g.target*100,100);
-              const daysTo=g.current>=g.target?0:Math.ceil((g.target-g.current)/15);
+              const daysTo=g.current>=g.target?0:Math.ceil((g.target-g.current)/SAVE_RATE);
               return (
                 <Card key={g.id} onClick={()=>{setEditGoal({...g});setSheet("editGoal");}}>
                   <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
@@ -832,7 +956,7 @@ export default function MeFirst() {
                     <span style={{color:T.inkLight}}>{fmt(g.target)}</span>
                   </div>
                   <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,marginTop:5}}>
-                    {daysTo===0?"🎉 Goal reached!":`~${daysTo} days at €15/day`}
+                    {daysTo===0?"🎉 Goal reached!":`~${daysTo} days at €${SAVE_RATE}/day`}
                   </div>
                 </Card>
               );
@@ -900,7 +1024,7 @@ export default function MeFirst() {
                   </div>
                   <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
                     <Field label="Days wanted">
-                      <NumInput value={item.daysWanted} onChange={v=>setWishlist(w=>w.map(x=>x.id===item.id?{...x,daysWanted:Math.round(v)}:x))}/>
+                      <NumInput value={item.daysWanted} onChange={v=>setWishlist(w=>w.map(x=>x.id===item.id?{...x,daysWanted:Math.max(0,Math.round(v))}:x))}/>
                     </Field>
                     <div style={{display:"flex",alignItems:"flex-end"}}>
                       <Btn variant={item.quizScore!=null?"outline":"primary"} style={{width:"100%",fontSize:13}} onClick={()=>{
@@ -935,21 +1059,20 @@ export default function MeFirst() {
                   <div style={{fontSize:28,fontWeight:300,fontStyle:"italic",color:"#a8d4a0"}}>{fmt(freeToSpend)}</div>
                 </div>
               </div>
-              <div style={{fontFamily:T.sans,fontSize:10,opacity:0.3,marginTop:8}}>{curPeriod.label||"current period"} · {fmt(recurringTotal)} reserved for bills</div>
+              <div style={{fontFamily:T.sans,fontSize:10,opacity:0.3,marginTop:8}}>{nowPeriod.label} · {fmt(recurringTotal)} reserved for bills</div>
             </Card>
 
             {budget.map(b=>{
-              // FIX #6: Only count each expense ONCE per bucket (no double-counting across buckets)
-              // Categories are unique per bucket by design; this is enforced in the UI.
-              // We still guard against it here by ensuring we only use this bucket's cats.
+              // FIX #9 + #10: bucketActual counts transfers/investments for
+              // savings/investment buckets, and includes recurring bills for
+              // spending buckets. Budget tab always uses the CURRENT period.
               const bucketCats = b.cats || [];
               const ideal = monthlyPay * b.pct / 100;
-              const actual = curPeriod.items
-                .filter(s => bucketCats.includes(s.category) && (s.type==="Expense"||!s.type))
-                .reduce((a,x)=>a+x.amount,0);
+              const actual = bucketActual(b, nowPeriod.items, recurring);
+              const bucketRec = b.kind==="spending" ? recurring.filter(r=>bucketCats.includes(r.category)).reduce((a,x)=>a+x.amount,0) : 0;
               const over = actual > ideal;
               const pct = ideal > 0 ? Math.min(actual/ideal*100,100) : 0;
-              const noCats = bucketCats.length === 0;
+              const noCats = b.kind==="spending" && bucketCats.length === 0;
               return (
                 <Card key={b.id||b.label} style={{padding:"14px 16px",borderLeft:`3px solid ${over?T.clay:b.color}`}}>
                   <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
@@ -967,14 +1090,20 @@ export default function MeFirst() {
                   <div style={{height:6,borderRadius:100,background:T.paper,overflow:"hidden",marginBottom:6}}>
                     <div style={{height:"100%",width:`${pct}%`,background:over?T.clay:b.color,borderRadius:100,transition:"width 0.7s"}}/>
                   </div>
+                  {b.kind==="savings" && (
+                    <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight}}>Fills from "Transfer to Savings" transactions</div>
+                  )}
+                  {b.kind==="investment" && (
+                    <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight}}>Fills from "Investment" transactions</div>
+                  )}
                   {noCats && (
                     <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,opacity:0.6,fontStyle:"italic"}}>
                       No categories linked — tap "Edit %" to connect spending
                     </div>
                   )}
-                  {!noCats && (
+                  {b.kind==="spending" && !noCats && (
                     <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight}}>
-                      {bucketCats.join(", ")}
+                      {bucketCats.join(", ")}{bucketRec>0 && ` · incl. ${fmt(bucketRec)} recurring`}
                     </div>
                   )}
                 </Card>
@@ -1007,15 +1136,13 @@ export default function MeFirst() {
         <div style={{display:"grid",gap:14}}>
           {draftSpend.type==="Expense" && parseFloat(draftSpend.amount)>0 && (()=>{
             const amt = parseFloat(draftSpend.amount)||0;
-            const afterSpend = remaining - amt;
+            const afterSpend = remaining - amt; // remaining is always CURRENT period
             const hoursEq = hourlyRate>0?(amt/hourlyRate).toFixed(1):"—";
             const isOver = afterSpend < 0;
-            const bucketMatch = budget.find(b=>(b.cats||[]).includes(draftSpend.category));
+            const bucketMatch = budget.find(b=>b.kind==="spending"&&(b.cats||[]).includes(draftSpend.category));
             const bucketIdeal = bucketMatch ? monthlyPay*bucketMatch.pct/100 : 0;
-            const bucketActual = bucketMatch
-              ? curPeriod.items.filter(s=>(bucketMatch.cats||[]).includes(s.category)&&(s.type==="Expense"||!s.type)).reduce((a,x)=>a+x.amount,0)
-              : 0;
-            const bucketAfter = bucketIdeal - bucketActual - amt;
+            const bucketNow = bucketMatch ? bucketActual(bucketMatch, nowPeriod.items, recurring) : 0;
+            const bucketAfter = bucketIdeal - bucketNow - amt;
             const bucketOver = bucketAfter < 0;
             return (
               <div style={{background:isOver?"#fff0ee":T.paper,borderRadius:12,padding:"12px 14px",display:"grid",gap:8}}>
@@ -1055,7 +1182,6 @@ export default function MeFirst() {
               {TRANSACTION_TYPES.map(t=><option key={t}>{t}</option>)}
             </Sel>
           </Field>
-          {/* FIX: Transfer to Savings requires a goal — Save button disabled until one is chosen */}
           {(draftSpend.type==="Transfer to Savings"||draftSpend.type==="Investment") && goals.length>0 && (
             <Field label="Which goal?">
               <Sel value={draftSpend.goalId} onChange={e=>setDraftSpend(d=>({...d,goalId:e.target.value}))}>
@@ -1082,7 +1208,6 @@ export default function MeFirst() {
           <Field label="Date">
             <TextInput type="date" value={draftSpend.date} onChange={e=>setDraftSpend(d=>({...d,date:e.target.value}))}/>
           </Field>
-          {/* FIX: Disable save for transfers without a goal selected */}
           <Btn variant="primary" style={{width:"100%",opacity:(
             (draftSpend.type==="Transfer to Savings"||draftSpend.type==="Investment") && !draftSpend.goalId && goals.length>0
           )?0.4:1}}
@@ -1095,18 +1220,25 @@ export default function MeFirst() {
       <Sheet open={sheet==="editSpend"&&!!editSpend} onClose={()=>setSheet(null)} title="Edit transaction">
         {editSpend&&(
           <div style={{display:"grid",gap:14}}>
+            {editSpend.type&&editSpend.type!=="Expense"&&(
+              <div style={{background:T.sage+"18",borderRadius:10,padding:"10px 14px",fontFamily:T.sans,fontSize:12,color:T.inkLight}}>
+                <TypeBadge type={editSpend.type}/> — changing the amount also adjusts the linked goal.
+              </div>
+            )}
             <Field label="Name">
               <TextInput value={editSpend.name||""} onChange={e=>setEditSpend({...editSpend,name:e.target.value})} placeholder={editSpend.category}/>
             </Field>
-            <Field label="Category">
-              <Sel value={editSpend.category} onChange={e=>setEditSpend({...editSpend,category:e.target.value})}>
-                {spendCats.map(c=><option key={c}>{c}</option>)}
-              </Sel>
-            </Field>
+            {(!editSpend.type||editSpend.type==="Expense")&&(
+              <Field label="Category">
+                <Sel value={editSpend.category} onChange={e=>setEditSpend({...editSpend,category:e.target.value})}>
+                  {spendCats.map(c=><option key={c}>{c}</option>)}
+                </Sel>
+              </Field>
+            )}
             <Field label="Amount (€)"><NumInput value={editSpend.amount} onChange={v=>setEditSpend({...editSpend,amount:v})}/></Field>
             <Field label="Date"><TextInput type="date" value={editSpend.date} onChange={e=>setEditSpend({...editSpend,date:e.target.value})}/></Field>
             <Btn variant="primary" style={{width:"100%"}} onClick={saveSpend}>Save changes</Btn>
-            <Btn variant="danger" style={{width:"100%"}} icon="trash" onClick={()=>{setSpending(s=>s.filter(x=>x.id!==editSpend.id));setEditSpend(null);setSheet(null);showToast("Deleted");}}>Delete</Btn>
+            <Btn variant="danger" style={{width:"100%"}} icon="trash" onClick={()=>{deleteSpendById(editSpend.id);setEditSpend(null);setSheet(null);showToast("Deleted");}}>Delete</Btn>
           </div>
         )}
       </Sheet>
@@ -1163,8 +1295,8 @@ export default function MeFirst() {
 
         {settingsPage==="general" && (
           <div style={{display:"grid",gap:14}}>
-            <Field label="Monthly income (€)"><NumInput value={monthlyPay} onChange={setMonthlyPay}/></Field>
-            <Field label="Monthly working hours"><NumInput value={monthlyHours} onChange={setMonthlyHours} placeholder="e.g. 160"/></Field>
+            <Field label="Monthly income (€)"><NumInput value={monthlyPay} onChange={v=>setMonthlyPay(Math.max(0,v))}/></Field>
+            <Field label="Monthly working hours"><NumInput value={monthlyHours} onChange={v=>setMonthlyHours(Math.max(0,v))} placeholder="e.g. 160"/></Field>
             <div style={{background:T.clay+"22",borderRadius:10,padding:"10px 14px",fontFamily:T.sans,fontSize:13,color:T.clay,border:`1px solid ${T.clay}44`}}>
               Hourly rate: <strong>€{hourlyRate.toFixed(2)}</strong>
               <span style={{fontSize:11,opacity:0.7}}> (calculated automatically)</span>
@@ -1211,7 +1343,7 @@ export default function MeFirst() {
                       <span style={{fontFamily:T.sans,fontSize:11,color:bucket?color:T.inkLight,opacity:bucket?1:0.5}}>
                         {bucket ? bucket.label : "unassigned"}
                       </span>
-                      <button onClick={()=>setSpendCats(c=>c.filter(x=>x!==cat))} style={{background:"none",border:"none",cursor:"pointer",padding:0,lineHeight:1,opacity:0.3,display:"flex"}}>
+                      <button onClick={()=>removeSpendCat(cat)} style={{background:"none",border:"none",cursor:"pointer",padding:0,lineHeight:1,opacity:0.3,display:"flex"}}>
                         <Icon name="close" size={14} color={T.ink}/>
                       </button>
                     </div>
@@ -1268,7 +1400,6 @@ export default function MeFirst() {
             })()}
             {budget.map((b,i)=>{
               const isOpen = expandedBucket === (b.id||b.label);
-              // FIX #6: Show visual warning when category is assigned to multiple buckets
               const assignedCats = b.cats||[];
               const otherBuckets = budget.filter((_,j)=>j!==i);
               const ideal = monthlyPay*b.pct/100;
@@ -1281,9 +1412,11 @@ export default function MeFirst() {
                       <div style={{fontStyle:"italic",fontSize:15,color:T.ink}}>{b.label}</div>
                       <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,marginTop:1}}>
                         {b.pct}% · {fmt(ideal)}
-                        {assignedCats.length>0
-                          ? ` · ${assignedCats.length} categor${assignedCats.length===1?"y":"ies"}`
-                          : " · no categories yet"}
+                        {b.kind==="savings" ? " · fills from transfers"
+                          : b.kind==="investment" ? " · fills from investments"
+                          : assignedCats.length>0
+                            ? ` · ${assignedCats.length} categor${assignedCats.length===1?"y":"ies"}`
+                            : " · no categories yet"}
                       </div>
                     </div>
                     <div style={{width:48,height:4,borderRadius:100,background:T.paper,overflow:"hidden"}}>
@@ -1295,39 +1428,46 @@ export default function MeFirst() {
                     <div style={{padding:"0 14px 14px",borderTop:`1px solid ${T.border}`}}>
                       <div style={{display:"flex",gap:10,alignItems:"center",marginBottom:14,paddingTop:12}}>
                         <Label style={{marginBottom:0,flex:1}}>Percentage</Label>
-                        <NumInput value={b.pct} onChange={v=>setBudget(bg=>bg.map((x,j)=>j===i?{...x,pct:v}:x))} style={{width:70,flex:"none",textAlign:"center"}}/>
+                        <NumInput value={b.pct} onChange={v=>setBudget(bg=>bg.map((x,j)=>j===i?{...x,pct:Math.max(0,v)}:x))} style={{width:70,flex:"none",textAlign:"center"}}/>
                         <div style={{fontFamily:T.sans,fontSize:13,color:T.inkLight}}>%</div>
                       </div>
                       <Bar pct={b.pct*5} color={b.color} style={{marginBottom:14}}/>
-                      <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,marginBottom:8}}>Assign categories:</div>
-                      <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
-                        {spendCats.map(cat=>{
-                          const included = assignedCats.includes(cat);
-                          const takenBy = otherBuckets.find(x=>(x.cats||[]).includes(cat));
-                          return (
-                            <button key={cat}
-                              onClick={()=>{
-                                // FIX #6: Auto-remove from other bucket when assigning here
-                                if (!included && takenBy) {
-                                  setBudget(bg=>bg.map(x=>
-                                    x.id===takenBy.id ? {...x,cats:(x.cats||[]).filter(c=>c!==cat)} :
-                                    x.id===b.id      ? {...x,cats:[...(x.cats||[]),cat]} : x
-                                  ));
-                                } else {
-                                  setBudget(bg=>bg.map((x,j)=>j===i?{...x,cats:included?assignedCats.filter(c=>c!==cat):[...assignedCats,cat]}:x));
-                                }
-                              }}
-                              style={{fontFamily:T.sans,fontSize:12,padding:"7px 12px",borderRadius:100,minHeight:34,cursor:"pointer",display:"flex",alignItems:"center",gap:5,
-                                border:`1.5px solid ${included?b.color:takenBy?takenBy.color+"66":T.border}`,
-                                background:included?b.color+"25":takenBy?takenBy.color+"10":"transparent",
-                                color:included?T.ink:takenBy?takenBy.color:T.inkLight}}>
-                              <CatEmoji cat={cat} size={13}/>
-                              <span>{cat}</span>
-                              {takenBy&&!included&&<span style={{fontSize:9,opacity:0.6}}>({takenBy.label})</span>}
-                            </button>
-                          );
-                        })}
-                      </div>
+                      {b.kind!=="spending" ? (
+                        <div style={{fontFamily:T.sans,fontSize:12,color:T.inkLight,lineHeight:1.5}}>
+                          This bucket fills automatically from {b.kind==="savings"?'"Transfer to Savings"':'"Investment"'} transactions — no spending categories needed.
+                        </div>
+                      ):(
+                        <>
+                          <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,marginBottom:8}}>Assign categories:</div>
+                          <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
+                            {spendCats.map(cat=>{
+                              const included = assignedCats.includes(cat);
+                              const takenBy = otherBuckets.find(x=>(x.cats||[]).includes(cat));
+                              return (
+                                <button key={cat}
+                                  onClick={()=>{
+                                    if (!included && takenBy) {
+                                      setBudget(bg=>bg.map(x=>
+                                        x.id===takenBy.id ? {...x,cats:(x.cats||[]).filter(c=>c!==cat)} :
+                                        x.id===b.id      ? {...x,cats:[...(x.cats||[]),cat]} : x
+                                      ));
+                                    } else {
+                                      setBudget(bg=>bg.map((x,j)=>j===i?{...x,cats:included?assignedCats.filter(c=>c!==cat):[...assignedCats,cat]}:x));
+                                    }
+                                  }}
+                                  style={{fontFamily:T.sans,fontSize:12,padding:"7px 12px",borderRadius:100,minHeight:34,cursor:"pointer",display:"flex",alignItems:"center",gap:5,
+                                    border:`1.5px solid ${included?b.color:takenBy?takenBy.color+"66":T.border}`,
+                                    background:included?b.color+"25":takenBy?takenBy.color+"10":"transparent",
+                                    color:included?T.ink:takenBy?takenBy.color:T.inkLight}}>
+                                  <CatEmoji cat={cat} size={13}/>
+                                  <span>{cat}</span>
+                                  {takenBy&&!included&&<span style={{fontSize:9,opacity:0.6}}>({takenBy.label})</span>}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
