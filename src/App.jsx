@@ -75,6 +75,16 @@ function migrateBudget(bud) {
   }));
 }
 
+// FIX (v3): older transfers/investments were saved with the Expense default
+// category ("Groceries") — relabel them on load
+function migrateSpending(sp) {
+  return sp.map(s =>
+    s.type === "Transfer to Savings" ? {...s, category:"Savings"}
+    : s.type === "Investment"        ? {...s, category:"Investments"}
+    : s
+  );
+}
+
 const QUIZ_Q = [
   { q:"Will you use this at least once a week?", w: 3 },
   { q:"Do you already own something similar?",   w:-2 },
@@ -129,7 +139,10 @@ function getPayPeriods(spending, paydayDay) {
   const today = new Date(); today.setHours(0,0,0,0);
   const y = today.getFullYear(), m = today.getMonth();
   let k = 0;
-  while (paydayForMonth(y, m + k, paydayDay) < today && k < 3) k++;
+  // FIX (v4): strict "<=" — on payday itself the NEW period starts today.
+  // With "<", the payday date was treated as the END of the old period,
+  // leaving today (and today's transactions) outside every period.
+  while (paydayForMonth(y, m + k, paydayDay) <= today && k < 3) k++;
   const bounds = [];
   for (let i = k - 6; i <= k; i++) bounds.push(paydayForMonth(y, m + i, paydayDay));
   const periods = [];
@@ -168,7 +181,8 @@ function bucketActual(b, items, recurring) {
 }
 
 function impulseScore(days, quiz) {
-  const d = Math.min(days/90,1), q = quiz!=null?quiz/10:0.3;
+  // FIX (v5): 30-day horizon (was 90) — waiting now visibly moves the verdict
+  const d = Math.min(days/30,1), q = quiz!=null?quiz/10:0.3;
   return Math.min((d*0.5+q*0.5)*100,100);
 }
 function impulseLabel(score) {
@@ -411,6 +425,9 @@ export default function MeFirst() {
   const [periodIdx,      setPeriodIdx]      = useState(0);
   const [confirmClear,   setConfirmClear]   = useState(false);
   const [newCatName,     setNewCatName]     = useState("");
+  const [newCatBucket,   setNewCatBucket]   = useState(""); // NEW (v5): bucket chosen while creating a category
+  const [hideChecklist,  setHideChecklist]  = useState(false); // NEW (v5): setup checklist dismissed
+  const [purchaseWishId, setPurchaseWishId] = useState(null); // wishlist item being logged as purchased
   const [toast,          setToast]          = useState({visible:false,message:""});
 
   // FIX #1: local-timezone "today" — toISOString() gave yesterday's date
@@ -418,7 +435,7 @@ export default function MeFirst() {
   const today = todayLocalISO();
   const freshSpend = useCallback(() => ({name:"",category:"Groceries",amount:"",date:today,type:"Expense",goalId:""}), [today]);
   const [draftSpend,  setDraftSpend]  = useState(freshSpend());
-  const [draftWish,   setDraftWish]   = useState({name:"",price:"",category:"Fashion"});
+  const [draftWish,   setDraftWish]   = useState({name:"",price:"",category:"Clothing",daysWanted:""});
   const [draftGoal,   setDraftGoal]   = useState({name:"",target:"",current:""});
   const [draftRecurr, setDraftRecurr] = useState({name:"",category:"Groceries",amount:"",dayOfMonth:1});
 
@@ -451,7 +468,7 @@ export default function MeFirst() {
         if (scats  != null) setSpendCats(scats);
         if (gs     != null) setGoals(gs);
         if (wl     != null) setWishlist(wl);
-        if (sp     != null) setSpending(sp);
+        if (sp     != null) setSpending(migrateSpending(sp)); // FIX (v3)
         if (rec    != null) setRecurring(rec);
         if (bud    != null) setBudget(migrateBudget(bud)); // FIX #9: migrate old saved budgets
       } catch(e) {
@@ -464,6 +481,11 @@ export default function MeFirst() {
     loadAll();
     return () => { cancelled = true; clearTimeout(fallbackTimer); };
   },[]);
+
+  // NEW (v5): separate, failure-safe load of the checklist flag —
+  // storageGet never throws (returns null on any error), so this can't
+  // break the main load path
+  useEffect(()=>{ storageGet("mf:hidechecklist").then(v=>{ if(v) setHideChecklist(true); }); },[]);
 
   useEffect(()=>{ if(ready) storageSet("mf:pay",       monthlyPay);   },[monthlyPay,  ready]);
   useEffect(()=>{ if(ready) storageSet("mf:hours",     monthlyHours); },[monthlyHours,ready]);
@@ -534,14 +556,27 @@ export default function MeFirst() {
   function addSpend() {
     const amt = parseFloat(draftSpend.amount);
     if (!amt || amt <= 0) { showToast("Enter an amount above zero"); return; }
-    const name = draftSpend.name.trim() || draftSpend.category;
-    const entry = {id:Date.now(),...draftSpend,name,amount:amt};
+    // FIX (v3): transfers/investments carry their own label — never the
+    // leftover Expense default ("Groceries")
+    const category = draftSpend.type==="Transfer to Savings" ? "Savings"
+                   : draftSpend.type==="Investment" ? "Investments"
+                   : draftSpend.category;
+    const name = draftSpend.name.trim() || category;
+    const entry = {id:Date.now(),...draftSpend,name,category,amount:amt};
     setSpending(s=>[...s,entry]);
     if ((entry.type==="Transfer to Savings"||entry.type==="Investment") && entry.goalId) {
       applyGoalDelta(entry.goalId, entry.amount);
     }
     setDraftSpend(freshSpend());
-    setSheet(null); showToast("Saved ✓");
+    // NEW (v3): if this came from the wishlist "I bought it" button,
+    // remove the item from the wishlist
+    if (purchaseWishId != null) {
+      setWishlist(w=>w.filter(x=>x.id!==purchaseWishId));
+      setPurchaseWishId(null);
+      setSheet(null); showToast("Purchased ✓ — off the wishlist");
+    } else {
+      setSheet(null); showToast("Saved ✓");
+    }
   }
 
   // FIX #3 + #5: editing a transfer adjusts the goal by the difference,
@@ -561,8 +596,11 @@ export default function MeFirst() {
   function addWish() {
     const price = parseFloat(draftWish.price);
     if (!draftWish.name || !price || price <= 0) { showToast("Add a name and price above zero"); return; }
-    setWishlist(w=>[...w,{id:Date.now(),...draftWish,price,daysWanted:0,quizScore:null,savedAnswers:{}}]);
-    setDraftWish({name:"",price:"",category:"Fashion"}); setSheet(null); showToast("Added to wishlist ✓");
+    // NEW (v5): "how long have you wanted this?" captured at creation —
+    // the first verdict is meaningful instead of always "Impulse buy"
+    const daysWanted = Math.max(0, Math.round(parseFloat(draftWish.daysWanted)||0));
+    setWishlist(w=>[...w,{id:Date.now(),...draftWish,price,daysWanted,quizScore:null,savedAnswers:{}}]);
+    setDraftWish({name:"",price:"",category:spendCats.includes("Clothing")?"Clothing":spendCats[0]||"Other",daysWanted:""}); setSheet(null); showToast("Added to wishlist ✓");
   }
 
   // FIX #5: goals validated — target must be positive, starting amount non-negative
@@ -605,7 +643,14 @@ export default function MeFirst() {
   function addSpendCat() {
     const name = newCatName.trim();
     if (!name||spendCats.includes(name)) return;
-    setSpendCats(c=>[...c,name]); setNewCatName("");
+    setSpendCats(c=>[...c,name]);
+    // NEW (v5): bucket assignment happens at creation — no more invisible
+    // "unassigned" categories
+    if (newCatBucket) {
+      setBudget(bg=>bg.map(b=>String(b.id)===newCatBucket?{...b,cats:[...(b.cats||[]),name]}:b));
+    }
+    showToast(newCatBucket?"Category added ✓":"Category added — no bucket yet");
+    setNewCatName(""); setNewCatBucket("");
   }
 
   // FIX #6: deleting a category that's in use is blocked (would leave ghost
@@ -637,8 +682,9 @@ export default function MeFirst() {
     setEditGoal(null); setEditSpend(null); setEditRecurr(null);
     setQuizItem(null); setQuizAns({});
     setPeriodIdx(0); setExpandedBucket(null);
+    setHideChecklist(false); setNewCatBucket(""); setPurchaseWishId(null); // NEW (v5)
     ["mf:goals","mf:wishlist","mf:spending","mf:recurring","mf:budget",
-     "mf:pay","mf:hours","mf:paydayday","mf:spendcats"].forEach(k=>storageDelete(k));
+     "mf:pay","mf:hours","mf:paydayday","mf:spendcats","mf:hidechecklist"].forEach(k=>storageDelete(k));
     setConfirmClear(false); setSheet(null);
   }
 
@@ -684,16 +730,33 @@ export default function MeFirst() {
         {/* ════ HOME ════ */}
         {tab==="home" && (
           <div style={{display:"grid",gap:12}}>
-            {spending.length===0 && goals.length===0 && (
-              <Card style={{background:T.cream}}>
-                <div style={{fontFamily:T.sans,fontSize:14,color:T.inkLight,lineHeight:1.7}}>
-                  <div style={{fontFamily:T.serif,fontStyle:"italic",fontSize:18,color:T.ink,marginBottom:10}}>Welcome. Let's get you set up. 🌿</div>
-                  <span style={{display:"block",marginTop:4}}>① Tap <strong>⚙</strong> to add your income, hours &amp; payday</span>
-                  <span style={{display:"block",marginTop:4}}>② Head to <strong>Savings</strong> and create your first goal</span>
-                  <span style={{display:"block",marginTop:4}}>③ Log your first expense in <strong>Spending</strong></span>
-                </div>
-              </Card>
-            )}
+            {/* NEW (v5): persistent setup checklist — derived purely from
+                existing state, shows until every step is done or dismissed */}
+            {(()=>{
+              const steps = [
+                {done: monthlyPay>0,      label:"Add your income & payday in ⚙ Settings"},
+                {done: goals.length>0,    label:"Create a savings goal"},
+                {done: spending.length>0, label:"Log your first expense"},
+                {done: recurring.length>0,label:"Add a recurring bill (rent, livery…)"},
+              ];
+              if (hideChecklist || steps.every(s=>s.done)) return null;
+              return (
+                <Card style={{background:T.cream}}>
+                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+                    <div style={{fontFamily:T.serif,fontStyle:"italic",fontSize:18,color:T.ink}}>Getting set up 🌿</div>
+                    <button onClick={()=>{setHideChecklist(true);storageSet("mf:hidechecklist",true);}} style={{background:"none",border:"none",cursor:"pointer",padding:4,opacity:0.4}}>
+                      <Icon name="close" size={16} color={T.ink}/>
+                    </button>
+                  </div>
+                  {steps.map((s,i)=>(
+                    <div key={i} style={{fontFamily:T.sans,fontSize:13,color:s.done?T.sage:T.inkLight,marginTop:6,display:"flex",gap:8,alignItems:"center"}}>
+                      <span>{s.done?"✅":"⬜"}</span>
+                      <span style={{textDecoration:s.done?"line-through":"none",opacity:s.done?0.7:1}}>{s.label}</span>
+                    </div>
+                  ))}
+                </Card>
+              );
+            })()}
 
             <Card style={{background:T.ink,color:T.cream}}>
               <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
@@ -862,7 +925,10 @@ export default function MeFirst() {
               <>
                 <div style={{fontStyle:"italic",fontSize:16,opacity:0.6,marginTop:4}}>Transactions</div>
                 {[...curPeriod.items].sort((a,b)=>localDate(b.date)-localDate(a.date)).map((s,idx)=>{
-                  const catColor = getCatColor(s.category, budget);
+                  // FIX (v3): transfers/investments get their own color, not the old category's
+                  const catColor = s.type==="Transfer to Savings" ? T.sage
+                                 : s.type==="Investment" ? T.teal
+                                 : getCatColor(s.category, budget);
                   return (
                   <SwipeableRow key={s.id} hintOnMount={idx===0}
                     onEdit={()=>{setEditSpend({...s});setSheet("editSpend");}}
@@ -1014,13 +1080,17 @@ export default function MeFirst() {
                       <div style={{fontFamily:T.sans,fontSize:16,fontWeight:600,color:T.inkLight}}>{hours}h</div>
                     </div>
                   </div>
-                  <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:14}}>
+                  <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:6}}>
                     <Pill color={color} bg={bg}>{text}</Pill>
                     <div style={{display:"flex",gap:5,alignItems:"center"}}>
                       {[0,1,2,3,4].map(i=>(
                         <div key={i} style={{width:i<filledSteps?10:8,height:i<filledSteps?10:8,borderRadius:"50%",background:i<filledSteps?color:T.border,transition:"all 0.4s ease"}}/>
                       ))}
                     </div>
+                  </div>
+                  {/* NEW (v5): the verdict shows its work */}
+                  <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,marginBottom:14}}>
+                    {item.daysWanted>0?`waited ${item.daysWanted}d of 30`:"just added"} · {item.quizScore!=null?`quiz ${item.quizScore}/10`:"quiz not taken yet"}
                   </div>
                   <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
                     <Field label="Days wanted">
@@ -1035,6 +1105,14 @@ export default function MeFirst() {
                       </Btn>
                     </div>
                   </div>
+                  {/* NEW (v3): mark as purchased → prefilled transaction sheet */}
+                  <Btn variant="sand" style={{width:"100%",marginTop:10,fontSize:13}} onClick={()=>{
+                    const cat = spendCats.includes(item.category) ? item.category
+                              : spendCats.includes("Other") ? "Other" : spendCats[0]||"Other";
+                    setDraftSpend({name:item.name,category:cat,amount:item.price,date:todayLocalISO(),type:"Expense",goalId:""});
+                    setPurchaseWishId(item.id);
+                    setSheet("addSpend");
+                  }}>I bought it — log the purchase 🛍️</Btn>
                 </Card>
               );
             })}
@@ -1055,11 +1133,12 @@ export default function MeFirst() {
                   <div style={{fontSize:28,fontWeight:300,fontStyle:"italic"}}>{fmt(monthlyPay)}</div>
                 </div>
                 <div style={{textAlign:"right"}}>
-                  <Label style={{color:"rgba(250,246,240,0.4)"}}>Free to spend</Label>
-                  <div style={{fontSize:28,fontWeight:300,fontStyle:"italic",color:"#a8d4a0"}}>{fmt(freeToSpend)}</div>
+                  {/* FIX (v3): live number — was showing the static plan, ignoring actual spending */}
+                  <Label style={{color:"rgba(250,246,240,0.4)"}}>Left this period</Label>
+                  <div style={{fontSize:28,fontWeight:300,fontStyle:"italic",color:remaining>=0?"#a8d4a0":"#d4a0a0"}}>{fmt(remaining)}</div>
                 </div>
               </div>
-              <div style={{fontFamily:T.sans,fontSize:10,opacity:0.3,marginTop:8}}>{nowPeriod.label} · {fmt(recurringTotal)} reserved for bills</div>
+              <div style={{fontFamily:T.sans,fontSize:10,opacity:0.3,marginTop:8}}>{nowPeriod.label} · {fmt(nowOutflow)} out of {fmt(freeToSpend)} free · {fmt(recurringTotal)} reserved for bills</div>
             </Card>
 
             {budget.map(b=>{
@@ -1132,8 +1211,13 @@ export default function MeFirst() {
       {/* ══ Sheets ══ */}
 
       {/* Add Spend */}
-      <Sheet open={sheet==="addSpend"} onClose={()=>setSheet(null)} title="Add transaction">
+      <Sheet open={sheet==="addSpend"} onClose={()=>{setSheet(null);setPurchaseWishId(null);}} title="Add transaction">
         <div style={{display:"grid",gap:14}}>
+          {purchaseWishId!=null && (
+            <div style={{background:T.sage+"18",borderRadius:10,padding:"10px 14px",fontFamily:T.sans,fontSize:12,color:T.inkLight}}>
+              Logging a wishlist purchase — saving removes it from your wishlist. 🛍️
+            </div>
+          )}
           {draftSpend.type==="Expense" && parseFloat(draftSpend.amount)>0 && (()=>{
             const amt = parseFloat(draftSpend.amount)||0;
             const afterSpend = remaining - amt; // remaining is always CURRENT period
@@ -1178,22 +1262,27 @@ export default function MeFirst() {
             <NumInput value={draftSpend.amount||""} onChange={v=>setDraftSpend(d=>({...d,amount:v}))} placeholder="0"/>
           </Field>
           <Field label="Type">
-            <Sel value={draftSpend.type} onChange={e=>setDraftSpend(d=>({...d,type:e.target.value,goalId:""}))}>
+            {/* FIX (v3): switching type also swaps the category — no more "Groceries" ghost on transfers */}
+            <Sel value={draftSpend.type} onChange={e=>{
+              const type = e.target.value;
+              setDraftSpend(d=>({...d,type,goalId:"",
+                category: type==="Transfer to Savings" ? "Savings"
+                        : type==="Investment" ? "Investments"
+                        : (spendCats.includes(d.category) ? d.category : spendCats[0]||"Other")}));
+            }}>
               {TRANSACTION_TYPES.map(t=><option key={t}>{t}</option>)}
             </Sel>
           </Field>
+          {/* FIX (v5): goal is OPTIONAL — general savings/investing without a
+              named goal is normal; the Savings/Investments buckets fill from
+              transaction type regardless */}
           {(draftSpend.type==="Transfer to Savings"||draftSpend.type==="Investment") && goals.length>0 && (
-            <Field label="Which goal?">
+            <Field label="Which goal? (optional)">
               <Sel value={draftSpend.goalId} onChange={e=>setDraftSpend(d=>({...d,goalId:e.target.value}))}>
-                <option value="">Select a goal…</option>
+                <option value="">No specific goal</option>
                 {goals.map(g=><option key={g.id} value={g.id}>{g.name}</option>)}
               </Sel>
             </Field>
-          )}
-          {(draftSpend.type==="Transfer to Savings"||draftSpend.type==="Investment") && goals.length===0 && (
-            <div style={{background:T.sand+"22",borderRadius:10,padding:"10px 14px",fontFamily:T.sans,fontSize:13,color:T.inkLight}}>
-              Create a savings goal first to log transfers.
-            </div>
           )}
           <Field label="Name (optional)">
             <TextInput placeholder={draftSpend.category} value={draftSpend.name} onChange={e=>setDraftSpend(d=>({...d,name:e.target.value}))}/>
@@ -1208,11 +1297,7 @@ export default function MeFirst() {
           <Field label="Date">
             <TextInput type="date" value={draftSpend.date} onChange={e=>setDraftSpend(d=>({...d,date:e.target.value}))}/>
           </Field>
-          <Btn variant="primary" style={{width:"100%",opacity:(
-            (draftSpend.type==="Transfer to Savings"||draftSpend.type==="Investment") && !draftSpend.goalId && goals.length>0
-          )?0.4:1}}
-            disabled={(draftSpend.type==="Transfer to Savings"||draftSpend.type==="Investment") && !draftSpend.goalId && goals.length>0}
-            onClick={addSpend}>Save</Btn>
+          <Btn variant="primary" style={{width:"100%"}} onClick={addSpend}>Save</Btn>
         </div>
       </Sheet>
 
@@ -1248,12 +1333,15 @@ export default function MeFirst() {
         <div style={{display:"grid",gap:14}}>
           <Field label="Item name"><TextInput placeholder="e.g. Dyson Airwrap" value={draftWish.name} onChange={e=>setDraftWish({...draftWish,name:e.target.value})}/></Field>
           <Field label="Price (€)"><NumInput value={draftWish.price||""} onChange={v=>setDraftWish({...draftWish,price:v})} placeholder="0"/></Field>
+          <Field label="How long have you wanted this? (days)">
+            <NumInput value={draftWish.daysWanted||""} onChange={v=>setDraftWish({...draftWish,daysWanted:v})} placeholder="0"/>
+          </Field>
           <Field label="Category">
             <Sel value={draftWish.category} onChange={e=>setDraftWish({...draftWish,category:e.target.value})}>
               {spendCats.map(c=><option key={c}>{c}</option>)}
             </Sel>
           </Field>
-          <Btn variant="primary" style={{width:"100%"}} onClick={addWish}>Add to wishlist</Btn>
+          <Btn variant="primary" style={{width:"100%"}} onClick={addWish}>Save</Btn>
         </div>
       </Sheet>
 
@@ -1263,7 +1351,7 @@ export default function MeFirst() {
           <Field label="Goal name"><TextInput placeholder="e.g. Dream holiday ✈️" value={draftGoal.name} onChange={e=>setDraftGoal({...draftGoal,name:e.target.value})}/></Field>
           <Field label="Target amount (€)"><NumInput value={draftGoal.target||""} onChange={v=>setDraftGoal({...draftGoal,target:v})} placeholder="0"/></Field>
           <Field label="Already saved (€)"><NumInput value={draftGoal.current||""} onChange={v=>setDraftGoal({...draftGoal,current:v})} placeholder="0"/></Field>
-          <Btn variant="primary" style={{width:"100%"}} onClick={addGoal}>Create goal</Btn>
+          <Btn variant="primary" style={{width:"100%"}} onClick={addGoal}>Save</Btn>
         </div>
       </Sheet>
 
@@ -1350,10 +1438,17 @@ export default function MeFirst() {
                   );
                 })}
               </div>
-              <div style={{display:"flex",gap:8}}>
+              {/* NEW (v5): pick the budget bucket while creating the category */}
+              <div style={{display:"grid",gap:8}}>
                 <TextInput placeholder="New category…" value={newCatName} onChange={e=>setNewCatName(e.target.value)}
                   onKeyDown={e=>{ if(e.key==="Enter") addSpendCat(); }}/>
-                <Btn variant="primary" style={{flexShrink:0,padding:"11px 18px"}} onClick={addSpendCat}>Add</Btn>
+                <div style={{display:"flex",gap:8}}>
+                  <Sel value={newCatBucket} onChange={e=>setNewCatBucket(e.target.value)}>
+                    <option value="">No bucket (assign later)</option>
+                    {budget.filter(b=>b.kind==="spending").map(b=><option key={b.id} value={String(b.id)}>{b.label}</option>)}
+                  </Sel>
+                  <Btn variant="primary" style={{flexShrink:0,padding:"11px 18px"}} onClick={addSpendCat}>Add</Btn>
+                </div>
               </div>
             </div>
             <div style={{paddingTop:8,borderTop:`1px solid ${T.border}`}}>
@@ -1485,8 +1580,8 @@ export default function MeFirst() {
           <Field label="Category"><Sel value={draftRecurr.category} onChange={e=>setDraftRecurr({...draftRecurr,category:e.target.value})}>{spendCats.map(c=><option key={c}>{c}</option>)}</Sel></Field>
           <Field label="Amount (€)"><NumInput value={draftRecurr.amount||""} onChange={v=>setDraftRecurr({...draftRecurr,amount:v})} placeholder="0"/></Field>
           <Field label="Day of month"><NumInput value={draftRecurr.dayOfMonth} onChange={v=>setDraftRecurr({...draftRecurr,dayOfMonth:Math.min(28,Math.max(1,Math.round(v)))})} placeholder="1"/></Field>
-          <Btn variant="primary" style={{width:"100%"}} onClick={addRecurring}>Add recurring</Btn>
-          <Btn variant="outline" style={{width:"100%"}} onClick={()=>{setSettingsPage("spending");setSheet("settings");}}>Back</Btn>
+          <Btn variant="primary" style={{width:"100%"}} onClick={addRecurring}>Save</Btn>
+          <Btn variant="outline" style={{width:"100%"}} onClick={()=>{setSettingsPage("spending");setSheet("settings");}}>Cancel</Btn>
         </div>
       </Sheet>
 
