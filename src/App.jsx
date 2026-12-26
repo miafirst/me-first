@@ -665,7 +665,7 @@ function PeriodDots({start,end,today}) {
     <g fontSize="12" fill={C.onGreen} textAnchor="middle">{"MTWTFSS".split("").map((d,i)=><text key={i} x={7+18*i} y="11">{d}</text>)}</g>
     {Array.from({length:total},(_,i)=>{ const [x,y]=at(i); return <circle key={i} cx={x} cy={y} r={i===gone?6.5:i<gone?5:3} fill={i===gone?C.ivory:i<gone?C.gold:"#8FB0A3"}/>; })}
     <circle cx={px} cy={py} r="5" fill="none" stroke={C.gold} strokeWidth="2"/>
-    <text x={beside?px+12:122} y={beside?py+4.5:py+21} textAnchor={beside?"start":"end"} fontSize="13" fill={C.ivory}>{shortDay(end)}</text>
+    <text x={beside?px+12:121} y={beside?py+4.5:py+21} textAnchor={beside?"start":"end"} fontSize="13" fill={C.ivory}>{shortDay(end)}</text>
   </svg>;
 }
 
@@ -816,7 +816,8 @@ function WishlistPage({a}) {
 const CSS = `
 @import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;1,500&family=Figtree:wght@400;500;600&display=swap');
 html{-webkit-text-size-adjust:100%}
-body{margin:0;background:${C.ivory}}
+/* iPhones colour the strip behind the clock with this */
+body{margin:0;background:${C.green}}
 .mf,.mf *{-webkit-tap-highlight-color:transparent}
 .mf{overflow-wrap:break-word}
 .mf button{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0;cursor:pointer;touch-action:manipulation}
