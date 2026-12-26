@@ -1,34 +1,92 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 
 // ─── Storage ──────────────────────────────────────────────────────────────────
-// Tries window.storage (Claude artifact API), falls back to localStorage, then to null
-const hasWindowStorage = typeof window !== "undefined" && window.storage && typeof window.storage.get === "function";
+// v6: data lives in this browser's localStorage and nowhere else. The old
+// Claude-preview storage and its 2-second timer are gone: that timer could start
+// the app (and save defaults) before the real data had loaded.
+const KEYS = {
+  pay:"mf:pay", hours:"mf:hours", paydayday:"mf:paydayday", spendcats:"mf:spendcats",
+  goals:"mf:goals", wishlist:"mf:wishlist", spending:"mf:spending",
+  recurring:"mf:recurring", budget:"mf:budget",
+};
+const K_CHECKLIST = "mf:hidechecklist";
+const K_BACKUP_AT = "mf:lastbackup";     // date of the last backup
+const K_UNDO      = "mf:beforerestore";  // copy taken just before a restore
+const K_DAMAGED   = "mf:damaged";        // raw copy of anything unreadable
 
-async function storageGet(key) {
-  if (hasWindowStorage) {
+function storageSet(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; } catch { return false; }
+}
+function storageDelete(key) { try { localStorage.removeItem(key); } catch {} }
+function storageRead(key) { // small flags only — unreadable just means "not set"
+  try { const v = localStorage.getItem(key); return v==null ? null : JSON.parse(v); } catch { return null; }
+}
+
+// What each stored item must look like. Used on load AND on restore.
+const isNum  = n => typeof n==="number" && Number.isFinite(n);
+const isObj  = o => !!o && typeof o==="object" && !Array.isArray(o);
+const isDate = d => typeof d==="string" && /^\d{4}-\d{2}-\d{2}$/.test(d) && !isNaN(new Date(d+"T00:00:00"));
+const listOf = ok => v => Array.isArray(v) && v.every(x=>isObj(x)&&ok(x));
+const VALID = {
+  pay:isNum, hours:isNum, paydayday:n=>isNum(n)&&n>=1&&n<=31,
+  spendcats:v=>Array.isArray(v)&&v.every(x=>typeof x==="string"),
+  goals:    listOf(g=>isNum(g.target)&&isNum(g.current)),
+  wishlist: listOf(w=>isNum(w.price)),
+  spending: listOf(x=>isNum(x.amount)&&typeof x.date==="string"),
+  recurring:listOf(r=>isNum(r.amount)),
+  budget:   listOf(b=>isNum(b.pct)),
+};
+
+// Reads everything. Anything present but unreadable is reported in `bad`
+// instead of being treated as "empty" and then overwritten.
+function readAll() {
+  const data = {}, bad = [];
+  let raw = null;
+  for (const name in KEYS) {
+    try { raw = localStorage.getItem(KEYS[name]); }
+    catch { return {data:{}, bad:[], blocked:true}; }
+    if (raw == null) continue;
     try {
-      const result = await window.storage.get(key);
-      return result && result.value != null ? JSON.parse(result.value) : null;
-    } catch { /* key not found or parse error */ }
+      const v = JSON.parse(raw);
+      if (VALID[name](v)) data[name] = v; else bad.push(name);
+    } catch { bad.push(name); }
   }
+  return {data, bad, blocked:false};
+}
+function readRaw() {
+  const out = {};
+  for (const name in KEYS) { try { const v = localStorage.getItem(KEYS[name]); if (v!=null) out[name]=v; } catch {} }
+  return out;
+}
+
+// ─── Backup files ─────────────────────────────────────────────────────────────
+function parseBackup(text) {
+  let b;
+  try { b = JSON.parse(text); } catch { return {error:"This file can't be read. Is it a me, first. backup?"}; }
+  if (!isObj(b) || b.app!=="me-first" || !isObj(b.data)) return {error:"This isn't a me, first. backup file."};
+  if (b.format!==1) return {error:"This backup comes from a newer version of the app."};
+  for (const name in KEYS) {
+    if (!(name in b.data))          return {error:`This backup is incomplete (${name} is missing). Nothing was changed.`};
+    if (!VALID[name](b.data[name])) return {error:`This backup is damaged (${name}). Nothing was changed.`};
+  }
+  return {backup:b};
+}
+// Returns "saved", "cancelled" or "failed". On iPhone this opens the share
+// sheet ("Save to Files"); elsewhere it downloads the file.
+async function sendFile(name, text) {
   try {
-    const v = localStorage.getItem(key);
-    return v != null ? JSON.parse(v) : null;
-  } catch { return null; }
-}
-
-async function storageSet(key, value) {
-  if (hasWindowStorage) {
-    try { await window.storage.set(key, JSON.stringify(value)); return; } catch {}
-  }
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch {}
-}
-
-async function storageDelete(key) {
-  if (hasWindowStorage) {
-    try { await window.storage.delete(key); return; } catch {}
-  }
-  try { localStorage.removeItem(key); } catch {}
+    const file = new File([text], name, {type:"application/json"});
+    const touch = navigator.maxTouchPoints > 0;
+    if (touch && navigator.canShare && navigator.canShare({files:[file]})) {
+      try { await navigator.share({files:[file]}); return "saved"; }
+      catch(e) { if (e && e.name==="AbortError") return "cancelled"; } // otherwise fall through to download
+    }
+    const url = URL.createObjectURL(file);
+    const a = document.createElement("a");
+    a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(url), 60000);
+    return "saved";
+  } catch { return "failed"; }
 }
 
 // ─── Design Tokens ────────────────────────────────────────────────────────────
@@ -93,7 +151,24 @@ const QUIZ_Q = [
   { q:"Would you still want it in 3 months?",   w: 3 },
 ];
 
-const fmt = n => "€" + Number(n||0).toLocaleString("en", {minimumFractionDigits:0,maximumFractionDigits:0});
+// v6: cents are shown whenever there are any (€12.99), whole euros stay short (€12)
+const round2 = n => Math.round((Number(n)||0)*100)/100;
+const fmt = n => {
+  const v = round2(n), d = Number.isInteger(v) ? 0 : 2;
+  return (v<0?"-":"") + "€" + Math.abs(v).toLocaleString("en", {minimumFractionDigits:d,maximumFractionDigits:d});
+};
+const sumAmt = items => round2(items.reduce((a,x)=>a+x.amount,0));
+
+// v6: understands 12,99 and 12.99, plus 1 234,56 / 1.234,56 / 1,234.56.
+// parseFloat stops at a comma, which is how "12,99" used to be saved as 12.
+function parseNum(text) {
+  let t = String(text??"").replace(/[\s€]/g,"");
+  const c = t.lastIndexOf(","), d = t.lastIndexOf(".");
+  if (c>=0 && d>=0) t = c>d ? t.replace(/\./g,"").replace(",",".") : t.replace(/,/g,"");
+  else if (c>=0)    t = t.split(",").length>2 ? t.replace(/,/g,"") : t.replace(",",".");
+  else if (t.split(".").length>2) t = t.replace(/\./g,"");
+  return /^-?(\d+\.?\d*|\.\d+)$/.test(t) ? parseFloat(t) : NaN;
+}
 
 // ─── Dates ────────────────────────────────────────────────────────────────────
 // FIX #1: NEVER use toISOString() for calendar dates — it converts to UTC and
@@ -144,13 +219,17 @@ function getPayPeriods(spending, paydayDay) {
   // leaving today (and today's transactions) outside every period.
   while (paydayForMonth(y, m + k, paydayDay) <= today && k < 3) k++;
   const bounds = [];
-  for (let i = k - 6; i <= k; i++) bounds.push(paydayForMonth(y, m + i, paydayDay));
+  // v6: go back as far as the oldest transaction (was: last 6 periods only)
+  const oldest = spending.reduce((a,s)=>isDate(s.date)&&s.date<a?s.date:a, "9999");
+  let back = k - 6;
+  while (oldest!=="9999" && back > k - 240 && toLocalISO(paydayForMonth(y, m + back, paydayDay)) > oldest) back--;
+  for (let i = back; i <= k; i++) bounds.push(paydayForMonth(y, m + i, paydayDay));
   const periods = [];
   for (let i = bounds.length - 1; i >= 1; i--) {
     const start = bounds[i-1], end = bounds[i];
     const endDisp = new Date(end); endDisp.setDate(endDisp.getDate() - 1); // inclusive label
     periods.push({
-      label: start.toLocaleDateString("en-GB",{day:"numeric",month:"short"}) + " – " + endDisp.toLocaleDateString("en-GB",{day:"numeric",month:"short"}),
+      label: start.toLocaleDateString("en-GB",{day:"numeric",month:"short"}) + " – " + endDisp.toLocaleDateString("en-GB",{day:"numeric",month:"short",...(end.getFullYear()!==y&&end<today?{year:"numeric"}:{})}),
       start, end,
       items: spending.filter(s => {
         const d = localDate(s.date);
@@ -171,13 +250,13 @@ function getCatColor(cat, budget) {
 // category expenses PLUS the monthly recurring bills mapped to their categories.
 function bucketActual(b, items, recurring) {
   if (b.kind === "savings")
-    return items.filter(s=>s.type==="Transfer to Savings").reduce((a,x)=>a+x.amount,0);
+    return sumAmt(items.filter(s=>s.type==="Transfer to Savings"));
   if (b.kind === "investment")
-    return items.filter(s=>s.type==="Investment").reduce((a,x)=>a+x.amount,0);
+    return sumAmt(items.filter(s=>s.type==="Investment"));
   const cats = b.cats || [];
   const spent = items.filter(s=>cats.includes(s.category)&&(s.type==="Expense"||!s.type)).reduce((a,x)=>a+x.amount,0);
   const rec = recurring.filter(r=>cats.includes(r.category)).reduce((a,x)=>a+x.amount,0);
-  return spent + rec;
+  return round2(spent + rec);
 }
 
 function impulseScore(days, quiz) {
@@ -207,22 +286,24 @@ const Field = ({label,children}) => <div style={{display:"grid",gap:4}}>{label&&
 
 // FIX #12 (minor): clearing the field no longer snaps back to "0" while typing.
 // We only re-sync local text from the value prop when they genuinely disagree.
-function NumInput({value,onChange,style,...rest}) {
+// v6: accepts a comma or a point. Fields with a minimum (payday) can be emptied
+// while typing — before, clearing "6" snapped to "1", so typing 5 gave 15.
+function NumInput({value,onChange,style,min=0,...rest}) {
   const [local,setLocal] = useState(String(value??""));
   useEffect(()=>{
-    const n = parseFloat(local);
-    const same = (!isNaN(n) && n === value) || (local === "" && (value === 0 || value == null));
-    if (!same) setLocal(String(value??""));
+    if (local==="" && min>0) return;
+    if ((parseNum(local)||0) !== (Number(value)||0)) setLocal(String(value??""));
   },[value]); // eslint-disable-line react-hooks/exhaustive-deps
   return (
     <input {...rest} inputMode="decimal" value={local}
       onChange={e=>{
-        setLocal(e.target.value);
-        const n=parseFloat(e.target.value);
-        if(!isNaN(n)) onChange(n);
-        else if(e.target.value===""||e.target.value==="-") onChange(0);
+        const text = e.target.value.replace(/[^\d.,\s-]/g,"");
+        setLocal(text);
+        const n = parseNum(text);
+        if (!isNaN(n)) { if (n>=min) onChange(n); }
+        else if (min<=0) onChange(0);
       }}
-      onBlur={()=>{ if(local===""||local==="-") setLocal(String(value??"")); }}
+      onBlur={()=>{ const n=parseNum(local); if(isNaN(n)||n<min) setLocal(String(value??"")); }}
       style={{fontFamily:T.sans,fontSize:16,border:`1.5px solid ${T.border}`,borderRadius:10,padding:"11px 14px",background:T.cream,color:T.ink,outline:"none",width:"100%",WebkitAppearance:"none",...style}}
     />
   );
@@ -388,10 +469,10 @@ function Toast({message,visible}) {
       position:"fixed",bottom:90,left:"50%",transform:`translateX(-50%) translateY(${visible?0:16}px)`,
       opacity:visible?1:0,transition:"all 0.25s ease",zIndex:500,pointerEvents:"none",
       background:T.ink,color:T.white,borderRadius:100,padding:"10px 20px",
-      fontFamily:T.sans,fontSize:13,fontWeight:500,whiteSpace:"nowrap",
+      fontFamily:T.sans,fontSize:13,fontWeight:500,width:"max-content",maxWidth:"calc(100vw - 32px)",textAlign:"center",
       boxShadow:"0 4px 20px rgba(70,49,38,0.25)",display:"flex",alignItems:"center",gap:8,
     }}>
-      <span style={{color:T.sage}}>✓</span> {message}
+      {message}
     </div>
   );
 }
@@ -429,11 +510,20 @@ export default function MeFirst() {
   const [hideChecklist,  setHideChecklist]  = useState(false); // NEW (v5): setup checklist dismissed
   const [purchaseWishId, setPurchaseWishId] = useState(null); // wishlist item being logged as purchased
   const [toast,          setToast]          = useState({visible:false,message:""});
+  const [saveFailed,     setSaveFailed]     = useState([]);    // v6: items that could not be saved
+  const [loadProblem,    setLoadProblem]    = useState(null);  // v6: {bad:[…]} or {blocked:true}
+  const [lastBackup,     setLastBackup]     = useState(()=>{ const d=storageRead(K_BACKUP_AT); return isDate(d)?d:null; });
+  const [restoreAsk,     setRestoreAsk]     = useState(null);  // v6: checked backup waiting for a yes
+  const [restoreError,   setRestoreError]   = useState("");
+  const [canUndo,        setCanUndo]        = useState(()=>storageRead(K_UNDO)!=null);
+  const [,               setNow]            = useState(0);
+  const fileRef  = useRef(null);
+  const toastRef = useRef(null);
 
   // FIX #1: local-timezone "today" — toISOString() gave yesterday's date
   // between midnight and 03:00 in Tallinn
   const today = todayLocalISO();
-  const freshSpend = useCallback(() => ({name:"",category:"Groceries",amount:"",date:today,type:"Expense",goalId:""}), [today]);
+  const freshSpend = useCallback(() => ({name:"",category:spendCats.includes("Groceries")?"Groceries":spendCats[0]||"Other",amount:"",date:todayLocalISO(),type:"Expense",goalId:""}), [today,spendCats]);
   const [draftSpend,  setDraftSpend]  = useState(freshSpend());
   const [draftWish,   setDraftWish]   = useState({name:"",price:"",category:"Clothing",daysWanted:""});
   const [draftGoal,   setDraftGoal]   = useState({name:"",target:"",current:""});
@@ -441,63 +531,99 @@ export default function MeFirst() {
 
   function showToast(msg) {
     setToast({visible:true,message:msg});
-    setTimeout(()=>setToast(t=>({...t,visible:false})),2000);
+    clearTimeout(toastRef.current);
+    toastRef.current = setTimeout(()=>setToast(t=>({...t,visible:false})),2600);
   }
 
-  // ── Persistence: load from storage on mount ──
+  // ── Persistence ──
+  function applyData(d) {
+    if (d.pay       != null) setMonthlyPay(d.pay);
+    if (d.hours     != null) setMonthlyHours(d.hours);
+    if (d.paydayday != null) setPaydayDay(d.paydayday);
+    if (d.spendcats != null) setSpendCats(d.spendcats);
+    if (d.goals     != null) setGoals(d.goals);
+    if (d.wishlist  != null) setWishlist(d.wishlist);
+    if (d.spending  != null) setSpending(migrateSpending(d.spending));
+    if (d.recurring != null) setRecurring(d.recurring);
+    if (d.budget    != null) setBudget(migrateBudget(d.budget));
+  }
   useEffect(()=>{
-    let cancelled = false;
-    const fallbackTimer = setTimeout(() => { if (!cancelled) setReady(true); }, 2000);
-    async function loadAll() {
-      try {
-        const [pay, hours, pday, scats, gs, wl, sp, rec, bud] = await Promise.all([
-          storageGet("mf:pay"),
-          storageGet("mf:hours"),
-          storageGet("mf:paydayday"),
-          storageGet("mf:spendcats"),
-          storageGet("mf:goals"),
-          storageGet("mf:wishlist"),
-          storageGet("mf:spending"),
-          storageGet("mf:recurring"),
-          storageGet("mf:budget"),
-        ]);
-        if (cancelled) return;
-        if (pay    != null) setMonthlyPay(pay);
-        if (hours  != null) setMonthlyHours(hours);
-        if (pday   != null) setPaydayDay(pday);
-        if (scats  != null) setSpendCats(scats);
-        if (gs     != null) setGoals(gs);
-        if (wl     != null) setWishlist(wl);
-        if (sp     != null) setSpending(migrateSpending(sp)); // FIX (v3)
-        if (rec    != null) setRecurring(rec);
-        if (bud    != null) setBudget(migrateBudget(bud)); // FIX #9: migrate old saved budgets
-      } catch(e) {
-        console.warn("Storage load failed:", e);
-      } finally {
-        clearTimeout(fallbackTimer);
-        if (!cancelled) setReady(true);
-      }
-    }
-    loadAll();
-    return () => { cancelled = true; clearTimeout(fallbackTimer); };
+    const {data, bad, blocked} = readAll();
+    // Unreadable data: stop here. Nothing is saved until you decide.
+    if (blocked || bad.length) { setLoadProblem({bad, blocked}); return; }
+    applyData(data);
+    if (storageRead(K_CHECKLIST)) setHideChecklist(true);
+    setReady(true);
+    // Ask the browser not to clear this data when space runs low
+    try { navigator.storage?.persist?.().catch(()=>{}); } catch {}
   },[]);
 
-  // NEW (v5): separate, failure-safe load of the checklist flag —
-  // storageGet never throws (returns null on any error), so this can't
-  // break the main load path
-  useEffect(()=>{ storageGet("mf:hidechecklist").then(v=>{ if(v) setHideChecklist(true); }); },[]);
+  // A home screen app can stay open for days. Refresh dates when it comes back.
+  useEffect(()=>{
+    const wake = () => { if (!document.hidden) setNow(n=>n+1); };
+    document.addEventListener("visibilitychange", wake);
+    return () => document.removeEventListener("visibilitychange", wake);
+  },[]);
 
-  useEffect(()=>{ if(ready) storageSet("mf:pay",       monthlyPay);   },[monthlyPay,  ready]);
-  useEffect(()=>{ if(ready) storageSet("mf:hours",     monthlyHours); },[monthlyHours,ready]);
-  useEffect(()=>{ if(ready) storageSet("mf:paydayday", paydayDay);    },[paydayDay,   ready]);
-  useEffect(()=>{ if(ready) storageSet("mf:spendcats", spendCats);    },[spendCats,   ready]);
-  useEffect(()=>{ if(ready) storageSet("mf:goals",     goals);        },[goals,       ready]);
-  useEffect(()=>{ if(ready) storageSet("mf:wishlist",  wishlist);     },[wishlist,    ready]);
-  useEffect(()=>{ if(ready) storageSet("mf:spending",  spending);     },[spending,    ready]);
-  useEffect(()=>{ if(ready) storageSet("mf:recurring", recurring);    },[recurring,   ready]);
-  useEffect(()=>{ if(ready) storageSet("mf:budget",    budget);       },[budget,      ready]);
+  function persist(name, value) {
+    if (!ready) return;
+    const ok = storageSet(KEYS[name], value);
+    setSaveFailed(f => ok ? (f.includes(name)?f.filter(x=>x!==name):f) : (f.includes(name)?f:[...f,name]));
+    if (!ok) setToast({visible:false,message:""}); // never leave "Saved ✓" up after a failure
+  }
+  useEffect(()=>persist("pay",       monthlyPay),   [monthlyPay,  ready]);
+  useEffect(()=>persist("hours",     monthlyHours), [monthlyHours,ready]);
+  useEffect(()=>persist("paydayday", paydayDay),    [paydayDay,   ready]);
+  useEffect(()=>persist("spendcats", spendCats),    [spendCats,   ready]);
+  useEffect(()=>persist("goals",     goals),        [goals,       ready]);
+  useEffect(()=>persist("wishlist",  wishlist),     [wishlist,    ready]);
+  useEffect(()=>persist("spending",  spending),     [spending,    ready]);
+  useEffect(()=>persist("recurring", recurring),    [recurring,   ready]);
+  useEffect(()=>persist("budget",    budget),       [budget,      ready]);
+
+  // ── Backup & restore ──
+  const allData = () => ({pay:monthlyPay,hours:monthlyHours,paydayday:paydayDay,spendcats:spendCats,
+                          goals,wishlist,spending,recurring,budget});
+  async function backUp() {
+    const file = {app:"me-first",format:1,date:todayLocalISO(),data:allData()};
+    const result = await sendFile(`me-first-backup-${file.date}.json`, JSON.stringify(file,null,2));
+    if (result==="saved") {
+      storageSet(K_BACKUP_AT, file.date); setLastBackup(file.date);
+      showToast("Backup created ✓");
+    } else showToast(result==="cancelled" ? "Backup cancelled" : "Backup failed — nothing was saved");
+  }
+  async function pickBackup(e) {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!f) return;
+    setRestoreAsk(null); setRestoreError("");
+    let text; try { text = await f.text(); } catch { setRestoreError("This file couldn't be opened."); return; }
+    const {backup, error} = parseBackup(text);
+    if (error) setRestoreError(error); else setRestoreAsk(backup);
+  }
+  function doRestore() {
+    // Keep what is here now, so a restore can be undone
+    const before = loadProblem ? null : {app:"me-first",format:1,date:todayLocalISO(),data:allData()};
+    const kept = loadProblem ? storageSet(K_DAMAGED, readRaw()) : storageSet(K_UNDO, before);
+    if (!kept) { setRestoreError("There isn't room to keep a copy of your current data, so nothing was changed."); return; }
+    applyData(restoreAsk.data);
+    if (before) setCanUndo(true);
+    setRestoreAsk(null); setLoadProblem(null); setReady(true); setPeriodIdx(0); setSheet(null);
+    showToast("Backup restored ✓");
+  }
+  function undoRestore() {
+    const {backup} = parseBackup(JSON.stringify(storageRead(K_UNDO)));
+    if (!backup) { showToast("Couldn't undo — your data is unchanged"); return; }
+    applyData(backup.data); storageDelete(K_UNDO); setCanUndo(false); setPeriodIdx(0); setSheet(null);
+    showToast("Restore undone ✓");
+  }
+  function continueWithReadable() {
+    if (!storageSet(K_DAMAGED, readRaw())) { setRestoreError("Couldn't keep a copy of the damaged data, so nothing was changed. Save it as a file first."); return; }
+    applyData(readAll().data); setLoadProblem(null); setReady(true);
+  }
 
   // ── Computed ──
+  const hasData = spending.length+goals.length+wishlist.length+recurring.length > 0;
   const payday      = localDate(nextPayday);
   const todayMidnight = new Date(); todayMidnight.setHours(0,0,0,0);
   // FIX #13 (minor): round, not ceil — ceil was off by one across DST changes
@@ -510,23 +636,26 @@ export default function MeFirst() {
   const nowPeriod   = periods[0] || {items:spending, label:"current period"};
   const curPeriod   = periods[periodIdx] || nowPeriod;
 
-  const sumExpenses = items => items.filter(s=>s.type==="Expense"||!s.type).reduce((a,b)=>a+b.amount,0);
-  const sumOutflow  = items => items.reduce((a,b)=>a+b.amount,0); // expenses + transfers + investments
+  const daysSinceBackup = lastBackup ? Math.max(0,Math.round((todayMidnight - localDate(lastBackup))/86400000)) : null;
+  const backupText = daysSinceBackup===null ? "never" : daysSinceBackup===0 ? "today" : daysSinceBackup===1 ? "yesterday" : `${daysSinceBackup} days ago`;
 
-  const recurringTotal = recurring.reduce((a,r)=>a+r.amount,0);
-  const freeToSpend = monthlyPay - recurringTotal;
+  const sumExpenses = items => sumAmt(items.filter(s=>s.type==="Expense"||!s.type));
+  const sumOutflow  = items => sumAmt(items); // expenses + transfers + investments
+
+  const recurringTotal = sumAmt(recurring);
+  const freeToSpend = round2(monthlyPay - recurringTotal);
 
   // FIX #8: transfers & investments now reduce "left to spend" — money moved
   // to savings is money you no longer have available. Pay yourself first.
   const nowOutflow  = sumOutflow(nowPeriod.items);
-  const nowSaved    = nowPeriod.items.filter(s=>s.type==="Transfer to Savings"||s.type==="Investment").reduce((a,b)=>a+b.amount,0);
-  const remaining   = freeToSpend - nowOutflow;
+  const nowSaved    = sumAmt(nowPeriod.items.filter(s=>s.type==="Transfer to Savings"||s.type==="Investment"));
+  const remaining   = round2(freeToSpend - nowOutflow);
 
   // Spending tab (browsable periods)
   const periodExpenseItems = curPeriod.items.filter(s=>s.type==="Expense"||!s.type);
   const periodSpend   = sumExpenses(curPeriod.items);
   const periodOutflow = sumOutflow(curPeriod.items);
-  const periodSaved   = periodOutflow - periodSpend;
+  const periodSaved   = round2(periodOutflow - periodSpend);
   const spentByCat    = periodExpenseItems.reduce((acc,s)=>{acc[s.category]=(acc[s.category]||0)+s.amount;return acc;},{});
   const maxCat        = Math.max(...Object.values(spentByCat),1);
 
@@ -539,7 +668,7 @@ export default function MeFirst() {
   // ── Goal helpers (FIX #3) ──
   function applyGoalDelta(goalId, delta) {
     if (!goalId) return;
-    setGoals(g=>g.map(x=>x.id===parseInt(goalId)?{...x,current:Math.max(0, x.current+delta)}:x));
+    setGoals(g=>g.map(x=>x.id===parseInt(goalId)?{...x,current:Math.max(0, round2(x.current+delta))}:x));
   }
 
   // FIX #3: single delete path that REVERSES goal contributions —
@@ -554,8 +683,9 @@ export default function MeFirst() {
 
   // ── Financial Actions ──
   function addSpend() {
-    const amt = parseFloat(draftSpend.amount);
+    const amt = round2(draftSpend.amount);
     if (!amt || amt <= 0) { showToast("Enter an amount above zero"); return; }
+    if (!isDate(draftSpend.date)) { showToast("Choose a date"); return; } // v6: no date = hidden everywhere
     // FIX (v3): transfers/investments carry their own label — never the
     // leftover Expense default ("Groceries")
     const category = draftSpend.type==="Transfer to Savings" ? "Savings"
@@ -575,15 +705,21 @@ export default function MeFirst() {
       setPurchaseWishId(null);
       setSheet(null); showToast("Purchased ✓ — off the wishlist");
     } else {
-      setSheet(null); showToast("Saved ✓");
+      setSheet(null);
+      const later = nowPeriod.end && localDate(entry.date) >= nowPeriod.end;
+      showToast(later ? `Saved ✓ Counts from ${nowPeriod.end.toLocaleDateString("en-GB",{day:"numeric",month:"short"})}` : "Saved ✓");
     }
   }
+  // v6: always start with today's date — an app left open since Monday used to
+  // date Wednesday's coffee as Monday
+  function openAddSpend() { setDraftSpend(freshSpend()); setPurchaseWishId(null); setSheet("addSpend"); }
 
   // FIX #3 + #5: editing a transfer adjusts the goal by the difference,
   // and edited amounts are validated as positive
   function saveSpend() {
-    const amt = parseFloat(editSpend.amount);
+    const amt = round2(editSpend.amount);
     if (!amt || amt <= 0) { showToast("Amount must be above zero"); return; }
+    if (!isDate(editSpend.date)) { showToast("Choose a date"); return; }
     const orig = spending.find(x=>x.id===editSpend.id);
     const updated = {...editSpend, amount:amt};
     if (orig && (orig.type==="Transfer to Savings"||orig.type==="Investment") && orig.goalId) {
@@ -594,7 +730,7 @@ export default function MeFirst() {
   }
 
   function addWish() {
-    const price = parseFloat(draftWish.price);
+    const price = round2(draftWish.price);
     if (!draftWish.name || !price || price <= 0) { showToast("Add a name and price above zero"); return; }
     // NEW (v5): "how long have you wanted this?" captured at creation —
     // the first verdict is meaningful instead of always "Impulse buy"
@@ -605,16 +741,16 @@ export default function MeFirst() {
 
   // FIX #5: goals validated — target must be positive, starting amount non-negative
   function addGoal() {
-    const target = parseFloat(draftGoal.target);
-    const current = parseFloat(draftGoal.current)||0;
+    const target = round2(draftGoal.target);
+    const current = round2(draftGoal.current);
     if (!draftGoal.name || !target || target <= 0) { showToast("Add a name and target above zero"); return; }
     if (current < 0) { showToast("Saved amount can't be negative"); return; }
     setGoals(g=>[...g,{id:Date.now(),name:draftGoal.name,target,current}]);
     setDraftGoal({name:"",target:"",current:""}); setSheet(null); showToast("Goal created ✓");
   }
   function saveGoal() {
-    const target = parseFloat(editGoal.target);
-    const current = parseFloat(editGoal.current);
+    const target = round2(editGoal.target);
+    const current = round2(editGoal.current);
     if (!editGoal.name || !target || target <= 0 || isNaN(current) || current < 0) {
       showToast("Check the name and amounts"); return;
     }
@@ -626,14 +762,14 @@ export default function MeFirst() {
   // FIX #5: recurring amounts validated as positive — a negative recurring
   // expense used to silently INCREASE free-to-spend
   function addRecurring() {
-    const amt = parseFloat(draftRecurr.amount);
+    const amt = round2(draftRecurr.amount);
     if (!draftRecurr.name || !amt || amt <= 0) { showToast("Add a name and amount above zero"); return; }
     setRecurring(r=>[...r,{id:Date.now(),...draftRecurr,amount:amt}]);
     setDraftRecurr({name:"",category:spendCats[0]||"Other",amount:"",dayOfMonth:1});
     setSettingsPage("spending"); setSheet("settings"); showToast("Recurring added ✓");
   }
   function saveRecurring() {
-    const amt = parseFloat(editRecurr.amount);
+    const amt = round2(editRecurr.amount);
     if (!editRecurr.name || !amt || amt <= 0) { showToast("Amount must be above zero"); return; }
     setRecurring(r=>r.map(x=>x.id===editRecurr.id?{...editRecurr,amount:amt}:x));
     setEditRecurr(null); setSettingsPage("spending"); setSheet("settings"); showToast("Updated ✓");
@@ -684,9 +820,52 @@ export default function MeFirst() {
     setPeriodIdx(0); setExpandedBucket(null);
     setHideChecklist(false); setNewCatBucket(""); setPurchaseWishId(null); // NEW (v5)
     ["mf:goals","mf:wishlist","mf:spending","mf:recurring","mf:budget",
-     "mf:pay","mf:hours","mf:paydayday","mf:spendcats","mf:hidechecklist"].forEach(k=>storageDelete(k));
+     "mf:pay","mf:hours","mf:paydayday","mf:spendcats",K_CHECKLIST,K_BACKUP_AT,K_UNDO,K_DAMAGED].forEach(k=>storageDelete(k));
+    setLastBackup(null); setCanUndo(false);
     setConfirmClear(false); setSheet(null);
   }
+
+  const restoreUI = (
+    <>
+      <input ref={fileRef} type="file" accept=".json,application/json" onChange={pickBackup} style={{display:"none"}} aria-label="Backup file"/>
+      {restoreError && <div role="alert" style={{background:"#fff0ee",borderRadius:10,padding:"10px 14px",fontFamily:T.sans,fontSize:13,color:"#8f4a3b",lineHeight:1.5}}>{restoreError}</div>}
+      {restoreAsk && (
+        <div style={{background:T.paper,borderRadius:12,padding:16,display:"grid",gap:10}}>
+          <div style={{fontFamily:T.sans,fontSize:13,color:T.ink,lineHeight:1.5}}>
+            <strong>Backup from {isDate(restoreAsk.date)?localDate(restoreAsk.date).toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric"}):"unknown date"}</strong><br/>
+            {restoreAsk.data.spending.length} transactions · {restoreAsk.data.goals.length} goals · {restoreAsk.data.wishlist.length} wishlist items · {restoreAsk.data.recurring.length} bills<br/>
+            This replaces everything in the app now.
+          </div>
+          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
+            <Btn variant="outline" onClick={()=>setRestoreAsk(null)}>Cancel</Btn>
+            <Btn variant="primary" onClick={doRestore}>Restore</Btn>
+          </div>
+        </div>
+      )}
+    </>
+  );
+
+  // v6: something stored can't be read — stop, explain, overwrite nothing
+  if (loadProblem) return (
+    <div style={{minHeight:"100dvh",background:T.cream,color:T.ink,padding:"72px 20px 40px"}}>
+      <div style={{maxWidth:440,margin:"0 auto",display:"grid",gap:14}}>
+        <h2 style={{fontFamily:T.serif,fontStyle:"italic",fontWeight:300,fontSize:28,margin:0}}>
+          {loadProblem.blocked ? "This browser is blocking storage" : "Some of your data can't be read"}
+        </h2>
+        <div style={{fontFamily:T.sans,fontSize:14,lineHeight:1.6}}>
+          {loadProblem.blocked
+            ? "The app can't save anything here. Turn off private browsing, or open the app from your home screen icon."
+            : `The problem is in: ${loadProblem.bad.join(", ")}. Nothing has been changed or deleted.`}
+        </div>
+        {!loadProblem.blocked && <>
+          <Btn variant="primary" onClick={()=>fileRef.current.click()}>Restore from a backup</Btn>
+          <Btn variant="outline" onClick={()=>sendFile(`me-first-damaged-${todayLocalISO()}.json`, JSON.stringify(readRaw(),null,2))}>Save the damaged data as a file</Btn>
+          <Btn variant="outline" onClick={continueWithReadable}>Continue without the damaged part</Btn>
+          {restoreUI}
+        </>}
+      </div>
+    </div>
+  );
 
   if (!ready) return (
     <div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100dvh",fontFamily:T.serif,fontSize:22,fontStyle:"italic",color:T.inkLight,background:T.cream}}>
@@ -706,6 +885,7 @@ export default function MeFirst() {
     <div style={{fontFamily:T.serif,background:T.cream,minHeight:"100dvh",paddingBottom:72,color:T.ink}}>
       <style>{`
         @import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,500;1,300;1,400&family=DM+Sans:wght@300;400;500&display=swap');
+        body{margin:0;background:#faf6f0;}
         *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
         ::-webkit-scrollbar{display:none;}
         input[type=number]::-webkit-outer-spin-button,input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none;}
@@ -727,6 +907,16 @@ export default function MeFirst() {
 
       <div style={{padding:"20px 16px",maxWidth:480,margin:"0 auto"}}>
 
+        {/* v6: stays up until saving works again */}
+        {saveFailed.length>0 && (
+          <div role="alert" style={{background:"#fff0ee",border:"1.5px solid #8f4a3b",borderRadius:14,padding:16,marginBottom:12,display:"grid",gap:10}}>
+            <div style={{fontFamily:T.sans,fontSize:14,lineHeight:1.5,color:"#8f4a3b"}}>
+              <strong>Your latest changes are not saved.</strong> The phone's storage may be full or blocked. Back up now, before you close the app.
+            </div>
+            <Btn variant="primary" onClick={backUp}>Back up now</Btn>
+          </div>
+        )}
+
         {/* ════ HOME ════ */}
         {tab==="home" && (
           <div style={{display:"grid",gap:12}}>
@@ -744,7 +934,7 @@ export default function MeFirst() {
                 <Card style={{background:T.cream}}>
                   <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
                     <div style={{fontFamily:T.serif,fontStyle:"italic",fontSize:18,color:T.ink}}>Getting set up 🌿</div>
-                    <button onClick={()=>{setHideChecklist(true);storageSet("mf:hidechecklist",true);}} style={{background:"none",border:"none",cursor:"pointer",padding:4,opacity:0.4}}>
+                    <button onClick={()=>{setHideChecklist(true);storageSet(K_CHECKLIST,true);}} style={{background:"none",border:"none",cursor:"pointer",padding:4,opacity:0.4}}>
                       <Icon name="close" size={16} color={T.ink}/>
                     </button>
                   </div>
@@ -757,6 +947,16 @@ export default function MeFirst() {
                 </Card>
               );
             })()}
+
+            {/* v6: weekly backup reminder */}
+            {hasData && saveFailed.length===0 && (daysSinceBackup===null || daysSinceBackup>=7) && (
+              <Card style={{background:T.paper,padding:"12px 16px",display:"flex",alignItems:"center",gap:12}}>
+                <div style={{fontFamily:T.sans,fontSize:13,lineHeight:1.4,flex:1}}>
+                  <strong style={{fontWeight:500}}>Time to back up</strong><br/>Last backup: {backupText}
+                </div>
+                <Btn variant="primary" style={{padding:"10px 16px"}} onClick={backUp}>Back up</Btn>
+              </Card>
+            )}
 
             <Card style={{background:T.ink,color:T.cream}}>
               <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
@@ -850,7 +1050,7 @@ export default function MeFirst() {
           <div style={{display:"grid",gap:12}}>
             <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
               <h2 style={{fontStyle:"italic",fontWeight:300,fontSize:26}}>Spending</h2>
-              <Btn variant="primary" icon="plus" onClick={()=>setSheet("addSpend")}>Add</Btn>
+              <Btn variant="primary" icon="plus" onClick={openAddSpend}>Add</Btn>
             </div>
 
             <Card style={{background:T.paper,padding:"12px 16px"}}>
@@ -961,12 +1161,12 @@ export default function MeFirst() {
             {curPeriod.items.length===0 && spending.length===0 && (
               <EmptyState emoji="💸" title="No expenses yet"
                 subtitle={"Log your first expense to start tracking.\nEven a coffee counts."}
-                action="Log first expense" onAction={()=>setSheet("addSpend")}/>
+                action="Log first expense" onAction={openAddSpend}/>
             )}
             {curPeriod.items.length===0 && spending.length>0 && (
               <Card style={{textAlign:"center",padding:32}}>
                 <div style={{fontStyle:"italic",fontSize:16,opacity:0.4,marginBottom:8}}>Nothing logged this period</div>
-                <Btn variant="outline" style={{margin:"0 auto"}} icon="plus" onClick={()=>setSheet("addSpend")}>Add expense</Btn>
+                <Btn variant="outline" style={{margin:"0 auto"}} icon="plus" onClick={openAddSpend}>Add expense</Btn>
               </Card>
             )}
           </div>
@@ -1189,8 +1389,8 @@ export default function MeFirst() {
               );
             })}
             <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,textAlign:"center"}}>
-              Total: {budget.reduce((a,b)=>a+b.pct,0)}%
-              {budget.reduce((a,b)=>a+b.pct,0)!==100&&<span style={{color:T.clay}}> — should add up to 100%</span>}
+              Total: {round2(budget.reduce((a,b)=>a+b.pct,0))}%
+              {round2(budget.reduce((a,b)=>a+b.pct,0))!==100&&<span style={{color:T.clay}}> — should add up to 100%</span>}
             </div>
           </div>
         )}
@@ -1369,7 +1569,7 @@ export default function MeFirst() {
       </Sheet>
 
       {/* Settings */}
-      <Sheet open={sheet==="settings"} onClose={()=>{setSheet(null);setConfirmClear(false);setSettingsPage("general");}} title="Settings">
+      <Sheet open={sheet==="settings"} onClose={()=>{setSheet(null);setConfirmClear(false);setSettingsPage("general");setRestoreAsk(null);setRestoreError("");}} title="Settings">
         <div style={{display:"flex",gap:4,background:T.paper,borderRadius:12,padding:4,marginBottom:20}}>
           {[["general","General"],["spending","Spending"],["budget","Budget"]].map(([id,label])=>(
             <button key={id} onClick={()=>setSettingsPage(id)} style={{flex:1,fontFamily:T.sans,fontSize:12,fontWeight:500,padding:"8px 4px",borderRadius:9,border:"none",cursor:"pointer",transition:"all 0.18s",
@@ -1390,7 +1590,7 @@ export default function MeFirst() {
               <span style={{fontSize:11,opacity:0.7}}> (calculated automatically)</span>
             </div>
             <Field label="Payday — day of month">
-              <NumInput value={paydayDay} onChange={v=>setPaydayDay(Math.min(28,Math.max(1,Math.round(v||1))))} placeholder="e.g. 6"/>
+              <NumInput value={paydayDay} min={1} onChange={v=>setPaydayDay(Math.min(28,Math.round(v)))} placeholder="e.g. 6"/>
             </Field>
             <div style={{background:T.paper,borderRadius:10,padding:"10px 14px",fontFamily:T.sans,fontSize:13,color:T.inkLight}}>
               Next payday: <strong style={{color:T.ink}}>{localDate(nextPayday).toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"long"})}</strong>
@@ -1398,13 +1598,23 @@ export default function MeFirst() {
             </div>
             <Btn variant="primary" style={{width:"100%",marginTop:4}} onClick={()=>{setSheet(null);setConfirmClear(false);setSettingsPage("general");}}>Done</Btn>
             <div style={{marginTop:8,paddingTop:16,borderTop:`1px solid ${T.border}`}}>
+              <Label>Your data</Label>
+              <div style={{display:"grid",gap:10,marginBottom:24}}>
+                <div style={{fontFamily:T.sans,fontSize:13,lineHeight:1.5}}>
+                  Everything is stored only on this device. Last backup: <strong>{backupText}</strong>
+                </div>
+                <Btn variant="primary" onClick={backUp}>Back up now</Btn>
+                <Btn variant="outline" onClick={()=>{setRestoreError("");fileRef.current.click();}}>Restore from a backup</Btn>
+                {restoreUI}
+                {canUndo && !restoreAsk && <Btn variant="ghost" onClick={undoRestore}>Undo last restore</Btn>}
+              </div>
               <Label>Danger zone</Label>
               {!confirmClear?(
                 <Btn variant="danger" style={{width:"100%"}} icon="trash" onClick={()=>setConfirmClear(true)}>Clear all data</Btn>
               ):(
                 <div style={{background:"#fff0ee",borderRadius:12,padding:16,display:"grid",gap:10}}>
                   <div style={{fontFamily:T.sans,fontSize:13,color:T.clay,lineHeight:1.5}}>
-                    This will permanently delete everything. <strong>Cannot be undone.</strong>
+                    This permanently deletes everything in the app. Last backup: <strong>{backupText}</strong>.
                   </div>
                   <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
                     <Btn variant="outline" style={{width:"100%"}} onClick={()=>setConfirmClear(false)}>Cancel</Btn>
@@ -1484,7 +1694,7 @@ export default function MeFirst() {
         {settingsPage==="budget" && (
           <div style={{display:"grid",gap:10}}>
             {(()=>{
-              const total = budget.reduce((a,b)=>a+b.pct,0);
+              const total = round2(budget.reduce((a,b)=>a+b.pct,0));
               const ok = total===100;
               return (
                 <div style={{fontFamily:T.sans,fontSize:12,color:ok?T.sage:T.clay,padding:"10px 14px",borderRadius:10,background:ok?T.sage+"18":"#fff0ee",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
@@ -1579,7 +1789,7 @@ export default function MeFirst() {
           <Field label="Name"><TextInput placeholder="e.g. Rent, Netflix, Horse livery" value={draftRecurr.name} onChange={e=>setDraftRecurr({...draftRecurr,name:e.target.value})}/></Field>
           <Field label="Category"><Sel value={draftRecurr.category} onChange={e=>setDraftRecurr({...draftRecurr,category:e.target.value})}>{spendCats.map(c=><option key={c}>{c}</option>)}</Sel></Field>
           <Field label="Amount (€)"><NumInput value={draftRecurr.amount||""} onChange={v=>setDraftRecurr({...draftRecurr,amount:v})} placeholder="0"/></Field>
-          <Field label="Day of month"><NumInput value={draftRecurr.dayOfMonth} onChange={v=>setDraftRecurr({...draftRecurr,dayOfMonth:Math.min(28,Math.max(1,Math.round(v)))})} placeholder="1"/></Field>
+          <Field label="Day of month"><NumInput value={draftRecurr.dayOfMonth} onChange={v=>setDraftRecurr({...draftRecurr,dayOfMonth:Math.min(28,Math.round(v))})} min={1} placeholder="1"/></Field>
           <Btn variant="primary" style={{width:"100%"}} onClick={addRecurring}>Save</Btn>
           <Btn variant="outline" style={{width:"100%"}} onClick={()=>{setSettingsPage("spending");setSheet("settings");}}>Cancel</Btn>
         </div>
@@ -1592,7 +1802,7 @@ export default function MeFirst() {
             <Field label="Name"><TextInput value={editRecurr.name} onChange={e=>setEditRecurr({...editRecurr,name:e.target.value})}/></Field>
             <Field label="Category"><Sel value={editRecurr.category} onChange={e=>setEditRecurr({...editRecurr,category:e.target.value})}>{spendCats.map(c=><option key={c}>{c}</option>)}</Sel></Field>
             <Field label="Amount (€)"><NumInput value={editRecurr.amount} onChange={v=>setEditRecurr({...editRecurr,amount:v})}/></Field>
-            <Field label="Day of month"><NumInput value={editRecurr.dayOfMonth} onChange={v=>setEditRecurr({...editRecurr,dayOfMonth:Math.min(28,Math.max(1,Math.round(v)))})} /></Field>
+            <Field label="Day of month"><NumInput value={editRecurr.dayOfMonth} onChange={v=>setEditRecurr({...editRecurr,dayOfMonth:Math.min(28,Math.round(v))})} min={1} /></Field>
             <Btn variant="primary" style={{width:"100%"}} onClick={saveRecurring}>Save changes</Btn>
             <Btn variant="danger" style={{width:"100%"}} icon="trash" onClick={deleteRecurring}>Delete</Btn>
           </div>
