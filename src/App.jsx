@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from "react";
+import React, { useState, useEffect, useLayoutEffect, useRef, useMemo } from "react";
 
 // ─── Storage ──────────────────────────────────────────────────────────────────
 // v6: data lives in this browser's localStorage and nowhere else. The old
@@ -89,86 +89,62 @@ async function sendFile(name, text) {
   } catch { return "failed"; }
 }
 
-// ─── Design Tokens ────────────────────────────────────────────────────────────
-const T = {
-  cream:    "#faf6f0",
-  paper:    "#f5ede3",
-  ink:      "#2e2520",
-  inkLight: "#8a7060",
-  border:   "#e8ddd4",
-  white:    "#ffffff",
-  sage:     "#7a9e7e",
-  clay:     "#b8796a",
-  sand:     "#c4a882",
-  mist:     "#a8b5c8",
-  blush:    "#c4a0b0",
-  teal:     "#7a9ea0",
-  serif:    "'Cormorant Garamond', Georgia, serif",
-  sans:     "'DM Sans', sans-serif",
+// ─── Design ───────────────────────────────────────────────────────────────────
+// Green = money you have. Plum = spending and hours of work. Terracotta = too much.
+const C = {
+  green:"#214D40", onGreen:"#C9D8CF", dark:"#10271F", plum:"#55304A", gold:"#D9B56A",
+  ivory:"#F6ECE2", stone:"#EADCCD", track:"#D3BFAC", line:"#D8C7B6", stoneLine:"#CDB9A5",
+  text:"#30251F", grey:"#6B5A50", edge:"#8C7566", field:"#FFFAF4", red:"#9A4A32",
 };
+const SERIF = {fontFamily:"'Cormorant Garamond', Georgia, serif", fontWeight:500, fontVariantNumeric:"lining-nums"};
+const SANS  = "Figtree, system-ui, sans-serif";
+const ROW   = {display:"flex", justifyContent:"space-between", alignItems:"center", gap:12};
+const COL   = gap => ({display:"flex", flexDirection:"column", gap});
 
-const WISH_CATS  = ["Fashion","Beauty","Tech","Travel","Home","Wellness","Other"];
-const DEFAULT_SPEND_CATS = ["Groceries","Transport","Dining","Beauty","Home","Entertainment","Clothing","Health","Travel","Other"];
-const TRANSACTION_TYPES  = ["Expense","Transfer to Savings","Investment"];
-
-// FIX #11 (minor): the €/day savings assumption lives in ONE place now
-const SAVE_RATE = 15;
-
-// FIX #9: buckets now have a `kind` — "savings" and "investment" buckets fill
-// from transaction TYPE (transfers / investments), not from spending categories.
+// ─── Defaults ─────────────────────────────────────────────────────────────────
+const DEFAULT_CATS = ["Groceries","Transport","Dining","Beauty","Home","Entertainment","Clothing","Health","Travel","Other"];
 const DEFAULT_BUDGET = [
-  { id:1, label:"Savings",        pct:20, color:T.sage,  cats:[], kind:"savings"    },
-  { id:2, label:"Home & Bills",   pct:30, color:T.sand,  cats:["Home"],      kind:"spending" },
-  { id:3, label:"Transport",      pct:10, color:T.clay,  cats:["Transport"], kind:"spending" },
-  { id:4, label:"Groceries",      pct:15, color:T.mist,  cats:["Groceries"], kind:"spending" },
-  { id:5, label:"Personal & Fun", pct:15, color:T.blush, cats:["Beauty","Entertainment","Clothing","Dining"], kind:"spending" },
-  { id:6, label:"Investments",    pct:10, color:T.teal,  cats:[], kind:"investment" },
+  { id:1, label:"Savings",        pct:20, color:"#7a9e7e", cats:[],            kind:"savings"    },
+  { id:2, label:"Home & Bills",   pct:30, color:"#c4a882", cats:["Home"],      kind:"spending"   },
+  { id:3, label:"Transport",      pct:10, color:"#b8796a", cats:["Transport"], kind:"spending"   },
+  { id:4, label:"Groceries",      pct:15, color:"#a8b5c8", cats:["Groceries"], kind:"spending"   },
+  { id:5, label:"Personal & Fun", pct:15, color:"#c4a0b0", cats:["Beauty","Entertainment","Clothing","Dining"], kind:"spending" },
+  { id:6, label:"Investments",    pct:10, color:"#7a9ea0", cats:[],            kind:"investment" },
+];
+const SAVE_RATE = 15; // the "€15 less a day" tip on Savings
+const WAIT_DAYS = 30; // a wish has waited long enough after this many days
+const QUIZ = [
+  {q:"Will you use it at least once a week?",  w:3},
+  {q:"Do you already own something similar?",  w:-2},
+  {q:"Will it make your daily life better?",   w:2},
+  {q:"Is it replacing something broken?",      w:2},
+  {q:"Will you still want it in 3 months?",    w:3},
 ];
 
-// FIX #9: migrate budgets saved before `kind` existed
-function migrateBudget(bud) {
-  return bud.map(b => ({
-    ...b,
-    kind: b.kind || (b.label === "Savings" ? "savings" : b.label === "Investments" ? "investment" : "spending"),
-  }));
-}
-
-// FIX (v3): older transfers/investments were saved with the Expense default
-// category ("Groceries") — relabel them on load
-function migrateSpending(sp) {
-  return sp.map(s =>
-    s.type === "Transfer to Savings" ? {...s, category:"Savings"}
-    : s.type === "Investment"        ? {...s, category:"Investments"}
-    : s
-  );
-}
-
-const QUIZ_Q = [
-  { q:"Will you use this at least once a week?", w: 3 },
-  { q:"Do you already own something similar?",   w:-2 },
-  { q:"Will it improve your daily life?",        w: 2 },
-  { q:"Is this replacing something broken?",     w: 2 },
-  { q:"Would you still want it in 3 months?",   w: 3 },
-];
-
-// v6: cents are shown whenever there are any (€12.99), whole euros stay short (€12)
-const round2 = n => Math.round((Number(n)||0)*100)/100;
+// ─── Money ────────────────────────────────────────────────────────────────────
+const round2 = n => { const v = Math.round((Number(n)||0)*100)/100; return v===0 ? 0 : v; };
 const fmt = n => {
   const v = round2(n), d = Number.isInteger(v) ? 0 : 2;
-  return (v<0?"-":"") + "€" + Math.abs(v).toLocaleString("en", {minimumFractionDigits:d,maximumFractionDigits:d});
+  return (v<0?"−":"") + "€" + Math.abs(v).toLocaleString("en",{minimumFractionDigits:d,maximumFractionDigits:d});
 };
+// Big headline amounts: whole euros, always rounded towards zero
+const fmtBig = n => Math.abs(n)<10 ? fmt(n) : fmt(Math.trunc(n));
 const sumAmt = items => round2(items.reduce((a,x)=>a+x.amount,0));
+const plural = (n,one,many) => `${n} ${n===1?one:many}`;
 
-// v6: understands 12,99 and 12.99, plus 1 234,56 / 1.234,56 / 1,234.56.
-// parseFloat stops at a comma, which is how "12,99" used to be saved as 12.
+// Understands 12,99 and 12.99, 1 234,56, 1.234,56 and 1,234.56. Three digits
+// after a single mark can't be cents, so 1.234 and 1,234 both mean 1234.
 function parseNum(text) {
-  let t = String(text??"").replace(/[\s€]/g,"");
+  let t = String(text??"").replace(/[\s\u00a0€]/g,"");
   const c = t.lastIndexOf(","), d = t.lastIndexOf(".");
   if (c>=0 && d>=0) t = c>d ? t.replace(/\./g,"").replace(",",".") : t.replace(/,/g,"");
-  else if (c>=0)    t = t.split(",").length>2 ? t.replace(/,/g,"") : t.replace(",",".");
-  else if (t.split(".").length>2) t = t.replace(/\./g,"");
-  return /^-?(\d+\.?\d*|\.\d+)$/.test(t) ? parseFloat(t) : NaN;
+  else if (/^[1-9]\d{0,2}([.,]\d{3})+$/.test(t)) t = t.replace(/[.,]/g,"");
+  else t = t.replace(",",".");
+  return /^(\d+\.?\d*|\.\d+)$/.test(t) ? parseFloat(t) : NaN;
 }
+const money = text => { const n = round2(parseNum(text)); return n>0 && n<10000000 ? n : 0; };
+const numText = n => { const v = round2(n); return Number.isInteger(v) ? String(v) : v.toFixed(2); };
+const toText = n => n ? numText(n) : "";
 
 // ─── Dates ────────────────────────────────────────────────────────────────────
 // FIX #1: NEVER use toISOString() for calendar dates — it converts to UTC and
@@ -196,1654 +172,911 @@ function paydayForMonth(year, month, dayOfMonth) {
   return d;
 }
 
-// FIX #7: keep walking forward until a payday >= today is found. The weekend
-// shift can pull day 1–2 of next month back before today; offset<=2 covers it.
-function getNextPayday(dayOfMonth) {
-  const today = new Date(); today.setHours(0,0,0,0);
-  for (let offset = 0; offset <= 2; offset++) {
-    const d = paydayForMonth(today.getFullYear(), today.getMonth() + offset, dayOfMonth);
-    if (d >= today) return toLocalISO(d); // FIX #1: local serialization
-  }
-  return toLocalISO(paydayForMonth(today.getFullYear(), today.getMonth() + 2, dayOfMonth));
+const addDays   = (iso,n) => { const d = localDate(iso); d.setDate(d.getDate()+n); return toLocalISO(d); };
+const daysFrom  = (a,b) => Math.round((localDate(b)-localDate(a))/86400000); // whole days, safe across clock changes
+const dayMonth  = iso => localDate(iso).toLocaleDateString("en-GB",{day:"numeric",month:"short",...(iso.slice(0,4)!==todayLocalISO().slice(0,4)?{year:"numeric"}:{})}).replace("Sept","Sep");
+const dayLong   = iso => localDate(iso).toLocaleDateString("en-GB",{day:"numeric",month:"long"});
+const shortDay  = iso => localDate(iso).toLocaleDateString("en-GB",{day:"numeric",month:"short"}).replace("Sept","Sep");
+const nth       = n => n + (n%10===1&&n!==11 ? "st" : n%10===2&&n!==12 ? "nd" : n%10===3&&n!==13 ? "rd" : "th");
+const relDay    = (iso,today) => iso===today ? "today" : iso===addDays(today,-1) ? "yesterday" : dayMonth(iso);
+
+// The pay period a date belongs to: from one payday up to the day before the
+// next. A date on payday itself belongs to the period that starts that day.
+// `key` is the month the payday belongs to; bill ticks are stored under it.
+function periodOf(iso, paydayDay) {
+  const y = +iso.slice(0,4), m = +iso.slice(5,7)-1, at = i => toLocalISO(paydayForMonth(y,m+i,paydayDay));
+  let i = 1;
+  while (at(i) > iso) i--;
+  const n = new Date(y, m+i, 1), start = at(i), end = at(i+1);
+  return {start, end, last:addDays(end,-1), key:toLocalISO(n).slice(0,7), year:n.getFullYear(), month:n.getMonth(),
+          label:`${shortDay(start)} – ${shortDay(addDays(end,-1))}${start.slice(0,4)!==todayLocalISO().slice(0,4)&&addDays(end,-1).slice(0,4)!==todayLocalISO().slice(0,4)?" "+start.slice(0,4):""}`};
+}
+// Every day of the month falls exactly once between two paydays' set days
+function billDue(bill, period, paydayDay) {
+  const day = Math.min(28, Math.max(1, Math.round(Number(bill.dayOfMonth))||1));
+  return toLocalISO(new Date(period.year, period.month + (day>=paydayDay?0:1), day));
 }
 
-// FIX #2: half-open payday-to-payday periods: [payday_n, payday_n+1).
-// Every transaction lands in EXACTLY one period; a transaction dated on payday
-// belongs to the new period that starts that day.
-function getPayPeriods(spending, paydayDay) {
-  const today = new Date(); today.setHours(0,0,0,0);
-  const y = today.getFullYear(), m = today.getMonth();
-  let k = 0;
-  // FIX (v4): strict "<=" — on payday itself the NEW period starts today.
-  // With "<", the payday date was treated as the END of the old period,
-  // leaving today (and today's transactions) outside every period.
-  while (paydayForMonth(y, m + k, paydayDay) <= today && k < 3) k++;
-  const bounds = [];
-  // v6: go back as far as the oldest transaction (was: last 6 periods only)
-  const oldest = spending.reduce((a,s)=>isDate(s.date)&&s.date<a?s.date:a, "9999");
-  let back = k - 6;
-  while (oldest!=="9999" && back > k - 240 && toLocalISO(paydayForMonth(y, m + back, paydayDay)) > oldest) back--;
-  for (let i = back; i <= k; i++) bounds.push(paydayForMonth(y, m + i, paydayDay));
-  const periods = [];
-  for (let i = bounds.length - 1; i >= 1; i--) {
-    const start = bounds[i-1], end = bounds[i];
-    const endDisp = new Date(end); endDisp.setDate(endDisp.getDate() - 1); // inclusive label
-    periods.push({
-      label: start.toLocaleDateString("en-GB",{day:"numeric",month:"short"}) + " – " + endDisp.toLocaleDateString("en-GB",{day:"numeric",month:"short",...(end.getFullYear()!==y&&end<today?{year:"numeric"}:{})}),
-      start, end,
-      items: spending.filter(s => {
-        const d = localDate(s.date);
-        return d >= start && d < end; // half-open: no double-counting
-      }),
-    });
-  }
-  return periods; // periods[0] = current period
+// ─── Reading older data ───────────────────────────────────────────────────────
+// Fills in what newer versions need, without changing what is already there.
+const TRANSFER = "Transfer to Savings", INVEST = "Investment";
+const isExpense = x => x.type!==TRANSFER && x.type!==INVEST;
+const text = v => typeof v==="string" ? v : v==null ? "" : String(v);
+let lastId = 0;
+const newId = () => (lastId = Math.max(Date.now(), lastId+1));
+function tidyList(list, fix) {
+  const seen = new Set();
+  return list.map(x => {
+    let id = x.id;
+    if (id==null || seen.has(String(id))) id = newId(); // two things must never share an id
+    seen.add(String(id));
+    return {...fix(x), id};
+  });
+}
+function upgrade(d, asOf) {
+  const out = {...d};
+  if (d.spendcats) out.spendcats = [...new Set(d.spendcats)];
+  if (d.spending) out.spending = tidyList(d.spending, s => {
+    const category = s.type===TRANSFER ? "Savings" : s.type===INVEST ? "Investments" : text(s.category)||"Other";
+    return {...s, category, name:text(s.name)||category};
+  });
+  if (d.goals)     out.goals     = tidyList(d.goals,     g => ({...g, name:text(g.name)||"Goal"}));
+  if (d.recurring) out.recurring = tidyList(d.recurring, r => ({...r, name:text(r.name)||"Bill", category:text(r.category)||"Other"}));
+  if (d.budget)    out.budget    = tidyList(d.budget,    b => ({...b, label:text(b.label)||"Bucket", cats:Array.isArray(b.cats)?b.cats.filter(c=>typeof c==="string"):[],
+      kind:b.kind || (b.label==="Savings"?"savings":b.label==="Investments"?"investment":"spending")}));
+  // Wishes used to hold a number of days that never moved. Now they hold the date
+  // the wanting began. The id of a wish is the moment it was added.
+  if (d.wishlist)  out.wishlist  = tidyList(d.wishlist,  w => {
+    if (isDate(w.since)) return {...w, name:text(w.name)||"Wish", category:text(w.category)||"Other"};
+    const added = isNum(w.id) && w.id>1.5e12 && w.id<4e12 ? toLocalISO(new Date(w.id)) : asOf;
+    const days = Math.min(36500, Math.max(isNum(w.daysWanted)?Math.round(w.daysWanted):0, daysFrom(added,asOf), 0));
+    return {...w, name:text(w.name)||"Wish", category:text(w.category)||"Other", since:addDays(asOf,-days)};
+  });
+  return out;
 }
 
-function getCatColor(cat, budget) {
-  const bucket = budget.find(b=>(b.cats||[]).includes(cat));
-  return bucket ? bucket.color : T.sand;
+// ─── Rules ────────────────────────────────────────────────────────────────────
+const bucketEuros = (b,pay) => isNum(b.eur) ? b.eur : round2(pay*b.pct/100);
+const bucketPct   = (b,pay) => isNum(b.eur) ? (pay>0 ? b.eur/pay*100 : 0) : b.pct;
+const pctText     = n => String(Math.round(n*10)/10);
+function bucketUsed(b, items, bills) {
+  if (b.kind==="savings")    return sumAmt(items.filter(s=>s.type===TRANSFER));
+  if (b.kind==="investment") return sumAmt(items.filter(s=>s.type===INVEST));
+  return round2(sumAmt(items.filter(s=>isExpense(s)&&b.cats.includes(s.category))) + sumAmt(bills.filter(r=>b.cats.includes(r.category))));
 }
+// 0 to 10, from the saved answers. Older versions started at 5, so "no" to everything scored 5.
+function quizScore(w) {
+  const a = isObj(w.savedAnswers) ? w.savedAnswers : {};
+  if (QUIZ.every((_,i)=>a[i]==="yes"||a[i]==="no"))
+    return Math.max(0, Math.min(10, QUIZ.reduce((s,q,i)=>s+(a[i]==="yes"?q.w:0),0)));
+  return isNum(w.quizScore) ? w.quizScore : null;
+}
+// Half from waiting (up to 30 days), half from the quiz
+function wishRating(w, today) {
+  const days = Math.max(0, daysFrom(w.since, today)), quiz = quizScore(w);
+  const score = Math.min(days/WAIT_DAYS,1)*50 + (quiz??3)*5;
+  return {days, quiz, ok: score > 74.999};
+}
+const goalPct = g => g.target>0 ? (g.current>=g.target ? 100 : Math.min(99, Math.max(0, Math.round(g.current/g.target*100)))) : 0;
 
-// FIX #9 + #10: one source of truth for how much a bucket has "used".
-// savings/investment buckets count by transaction TYPE; spending buckets count
-// category expenses PLUS the monthly recurring bills mapped to their categories.
-function bucketActual(b, items, recurring) {
-  if (b.kind === "savings")
-    return sumAmt(items.filter(s=>s.type==="Transfer to Savings"));
-  if (b.kind === "investment")
-    return sumAmt(items.filter(s=>s.type==="Investment"));
-  const cats = b.cats || [];
-  const spent = items.filter(s=>cats.includes(s.category)&&(s.type==="Expense"||!s.type)).reduce((a,x)=>a+x.amount,0);
-  const rec = recurring.filter(r=>cats.includes(r.category)).reduce((a,x)=>a+x.amount,0);
-  return round2(spent + rec);
-}
-
-function impulseScore(days, quiz) {
-  // FIX (v5): 30-day horizon (was 90) — waiting now visibly moves the verdict
-  const d = Math.min(days/30,1), q = quiz!=null?quiz/10:0.3;
-  return Math.min((d*0.5+q*0.5)*100,100);
-}
-function impulseLabel(score) {
-  if (score<30) return {text:"Impulse buy",   color:T.clay,    bg:T.clay+"22"};
-  if (score<55) return {text:"Think it over", color:"#c4a060", bg:"#c4a06022"};
-  if (score<75) return {text:"Getting there", color:"#8aab7a", bg:"#8aab7a22"};
-  return              {text:"You deserve it", color:T.sage,    bg:T.sage+"22"};
-}
-
-const CAT_EMOJI = {
-  "Groceries":"🛒","Transport":"🚌","Dining":"🍽️","Beauty":"💅","Home":"🏠",
-  "Entertainment":"🎬","Clothing":"👗","Health":"💊","Travel":"✈️","Other":"📦",
-  "Savings":"🐷","Investments":"📈","Home & Bills":"🏠","Personal & Fun":"✨",
+// ─── Icons ────────────────────────────────────────────────────────────────────
+const ICONS = {
+  plus:<path d="M12 5v14M5 12h14"/>, right:<path d="M9 5l7 7-7 7"/>, left:<path d="M15 5l-7 7 7 7"/>,
+  down:<path d="M5 9l7 7 7-7"/>, close:<path d="M6 6l12 12M18 6L6 18"/>, tick:<path d="M5 12.5l4.5 4.5L19 7.5"/>,
+  trash:<path d="M4 7h16M9 7V4.5h6V7M18 7l-1 13H7L6 7"/>,
+  sliders:<><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></>,
+  gear:<><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></>,
+  spending:<><g transform="rotate(10 12 10)"><rect x="3" y="5" width="18" height="10" rx="1.8"/><circle cx="12" cy="10" r="2.4"/><path d="M6.2 10v.01M17.8 10v.01"/></g><path d="M3.4 16.4l.5 2.4a1.6 1.6 0 001.9 1.25L15.8 18.2"/></>,
+  budget:<><path d="M12 6.6C10 5.2 7 4.6 3 4.6v13.2c4 0 7 .6 9 2 2-1.4 5-2 9-2V4.6c-4 0-7 .6-9 2z"/><path d="M7 14.6v-1.8M10.3 15.2v-4M13.7 15.2V9.8M17 14.6V8.2"/></>,
+  home:<><path d="M4 11l8-7 8 7v9h-5.5v-5h-5v5H4z"/></>,
+  savings:<><path d="M5.2 9.2C6.5 7.2 8.9 6 11.6 6c1 0 2 .15 2.9.45C15.3 5.4 16.6 4.8 18 4.8v3.3c.8.7 1.4 1.5 1.8 2.4H21.5v4.2h-1.9c-.5.9-1.2 1.6-2.1 2.2V19.5h-3v-1.3c-.9.2-1.9.3-2.9.3-.7 0-1.4-.05-2-.15V19.5h-3v-2.4C5 16 3.9 14.2 3.9 12.2c0-1.1.45-2.1 1.3-3z"/><path d="M9.3 9.3c1.5-.6 3.1-.6 4.6-.1M16.6 11.2v.01M3.9 12.3C2.8 12.2 2.2 11.4 2.3 10.3"/></>,
+  wishlist:<><path d="M12 20S4 15.2 4 9.3A4.3 4.3 0 0112 7a4.3 4.3 0 018 2.3C20 15.2 12 20 12 20z"/></>,
 };
-function CatEmoji({cat, size=18}) {
-  return <span style={{fontSize:size,lineHeight:1,display:"inline-block"}}>{CAT_EMOJI[cat]||"💰"}</span>;
-}
-const Label = ({children,style}) => (
-  <div style={{fontFamily:T.sans,fontSize:10,letterSpacing:2.5,textTransform:"uppercase",color:T.inkLight,marginBottom:6,...style}}>{children}</div>
-);
-const Field = ({label,children}) => <div style={{display:"grid",gap:4}}>{label&&<Label>{label}</Label>}{children}</div>;
 
-// FIX #12 (minor): clearing the field no longer snaps back to "0" while typing.
-// We only re-sync local text from the value prop when they genuinely disagree.
-// v6: accepts a comma or a point. Fields with a minimum (payday) can be emptied
-// while typing — before, clearing "6" snapped to "1", so typing 5 gave 15.
-function NumInput({value,onChange,style,min=0,...rest}) {
-  const [local,setLocal] = useState(String(value??""));
-  useEffect(()=>{
-    if (local==="" && min>0) return;
-    if ((parseNum(local)||0) !== (Number(value)||0)) setLocal(String(value??""));
-  },[value]); // eslint-disable-line react-hooks/exhaustive-deps
-  return (
-    <input {...rest} inputMode="decimal" value={local}
-      onChange={e=>{
-        const text = e.target.value.replace(/[^\d.,\s-]/g,"");
-        setLocal(text);
-        const n = parseNum(text);
-        if (!isNaN(n)) { if (n>=min) onChange(n); }
-        else if (min<=0) onChange(0);
-      }}
-      onBlur={()=>{ const n=parseNum(local); if(isNaN(n)||n<min) setLocal(String(value??"")); }}
-      style={{fontFamily:T.sans,fontSize:16,border:`1.5px solid ${T.border}`,borderRadius:10,padding:"11px 14px",background:T.cream,color:T.ink,outline:"none",width:"100%",WebkitAppearance:"none",...style}}
-    />
-  );
-}
-const TextInput = ({style,...p}) => (
-  <input {...p} style={{fontFamily:T.sans,fontSize:16,border:`1.5px solid ${T.border}`,borderRadius:10,padding:"11px 14px",background:T.cream,color:T.ink,outline:"none",width:"100%",WebkitAppearance:"none",...style}}/>
+// ─── Building blocks ──────────────────────────────────────────────────────────
+const Icon = ({name,size=20,w=1.6}) => (
+  <svg aria-hidden="true" width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={w}
+    strokeLinecap="round" strokeLinejoin="round" style={{display:"block",flex:"none"}}>{ICONS[name]}</svg>
 );
-const Sel = ({children,style,...p}) => (
-  <select {...p} style={{fontFamily:T.sans,fontSize:16,border:`1.5px solid ${T.border}`,borderRadius:10,padding:"11px 14px",background:T.cream,color:T.ink,outline:"none",width:"100%",WebkitAppearance:"none",...style}}>
-    {children}
-  </select>
-);
-const Btn = ({variant="primary",style,children,icon,...p}) => {
-  const base = {fontFamily:T.sans,fontSize:14,fontWeight:500,border:"none",borderRadius:10,padding:"12px 20px",cursor:"pointer",transition:"opacity 0.15s",WebkitTapHighlightColor:"transparent",display:"flex",alignItems:"center",justifyContent:"center",gap:8};
-  const v = {
-    primary:{...base,background:T.ink,   color:T.cream},
-    outline:{...base,background:"transparent",color:T.ink,border:`1.5px solid ${T.border}`},
-    ghost:  {...base,background:"transparent",color:T.inkLight,padding:"8px 12px"},
-    danger: {...base,background:"transparent",color:T.clay,border:`1.5px solid ${T.clay}`},
-    sand:   {...base,background:T.paper,color:T.ink,border:`1.5px solid ${T.border}`},
-  };
-  return <button {...p} style={{...v[variant]||v.primary,...style}}>{icon&&<Icon name={icon} size={16} color={variant==="primary"?T.cream:variant==="danger"?T.clay:T.ink}/>}{children}</button>;
+const BTN = {
+  main:{background:C.green,color:C.ivory}, line:{border:`1.5px solid ${C.green}`,color:C.green},
+  red:{border:`1.5px solid ${C.red}`,color:C.red}, redfill:{background:C.red,color:C.ivory}, text:{color:C.green},
 };
-const Card = ({style,children,onClick}) => (
-  <div onClick={onClick} style={{background:T.white,borderRadius:16,padding:"18px 16px",boxShadow:"0 1px 12px rgba(46,37,32,0.07)",...(onClick?{cursor:"pointer"}:{}),...style}}>{children}</div>
-);
-const Bar = ({pct,color=T.sand,style}) => (
-  <div style={{height:6,borderRadius:100,background:T.paper,overflow:"hidden",...style}}>
-    <div style={{height:"100%",width:`${Math.min(Math.max(pct||0,0),100)}%`,background:color,borderRadius:100,transition:"width 0.7s ease"}}/>
+const Btn = ({kind="main",style,...p}) => <button type="button" {...p} style={{minHeight:52,padding:"6px 16px",borderRadius:20,fontWeight:500,textAlign:"center",
+  display:"flex",alignItems:"center",justifyContent:"center",gap:8,...BTN[kind],...style}}/>;
+const AddBtn = ({label,icon="plus",children="Add",dark,...p}) => <button type="button" aria-label={label} {...p} style={{height:48,padding:"0 20px",borderRadius:19,flex:"none",
+  background:dark?C.green:C.ivory,color:dark?C.ivory:C.text,fontWeight:500,display:"flex",alignItems:"center",gap:8}}><Icon name={icon} size={18} w={icon==="plus"?2:1.8}/>{children}</button>;
+const LinkBtn = ({style,...p}) => <button type="button" {...p} style={{minHeight:44,display:"flex",alignItems:"center",gap:6,fontSize:15,fontWeight:500,color:C.green,flex:"none",...style}}/>;
+const H2   = ({children,size=27,style,...p}) => <h2 {...p} style={{margin:0,...SERIF,fontStyle:"italic",fontSize:size,lineHeight:1.1,...style}}>{children}</h2>;
+const Big  = ({children,color=C.text,size=46}) => <div style={{...SERIF,fontSize:size,lineHeight:1.05,color,overflowWrap:"anywhere"}}>{children}</div>;
+const Note = ({children,color=C.grey}) => <p style={{margin:0,fontSize:15,color}}>{children}</p>;
+const Card = ({children,style}) => <section style={{background:C.stone,borderRadius:26,padding:20,...style}}>{children}</section>;
+const Bar  = ({pct,color=C.plum,label}) => (
+  <div role="img" aria-label={label} style={{height:10,borderRadius:5,background:C.track,overflow:"hidden"}}>
+    <div style={{width:`${Math.max(0,Math.min(100,pct||0))}%`,height:"100%",borderRadius:5,background:color}}/>
   </div>
 );
-const Pill = ({children,color,bg}) => (
-  <span style={{fontFamily:T.sans,fontSize:11,fontWeight:500,letterSpacing:0.3,padding:"4px 10px",borderRadius:100,background:bg||color+"22",color,display:"inline-block"}}>{children}</span>
-);
-const TypeBadge = ({type}) => {
-  const map = {
-    "Expense":             {color:T.clay, bg:T.clay+"22", label:"Expense"},
-    "Transfer to Savings": {color:T.sage, bg:T.sage+"22", label:"→ Savings"},
-    "Investment":          {color:T.teal, bg:T.teal+"22", label:"Investment"},
-  };
-  const s = map[type]||map["Expense"];
-  return <Pill color={s.color} bg={s.bg}>{s.label}</Pill>;
+// One line in a list: title, small print, amount
+const Row = ({title,sub,value,onClick,last,inline,label}) => {
+  const style = {width:"100%",boxSizing:"border-box",borderTop:`1px solid ${C.line}`,borderBottom:last?`1px solid ${C.line}`:0,minHeight:inline?54:58,padding:"6px 0",display:"flex",alignItems:"center",gap:10,textAlign:"left"};
+  const body = <>
+    <span style={{flex:1,minWidth:0,overflowWrap:"anywhere"}}><span style={{fontWeight:500}}>{title}</span>{sub && (inline ? " " : <br/>)}{sub && <span style={{fontSize:14,color:C.grey}}>{sub}</span>}</span>
+    <span style={{fontSize:17,flex:"none"}}>{value}</span>
+    {onClick && !inline && <span style={{color:C.green}}><Icon name="right" w={1.8}/></span>}
+  </>;
+  return onClick ? <button type="button" aria-label={label} onClick={onClick} style={style}>{body}</button> : <div style={style}>{body}</div>;
 };
+const Tick = ({on}) => <span style={{width:26,height:26,flex:"none",boxSizing:"border-box",borderRadius:9,border:`1.5px solid ${on?C.green:C.grey}`,background:on?C.green:"transparent",color:C.ivory,display:"flex",alignItems:"center",justifyContent:"center"}}>{on&&<Icon name="tick" size={16} w={3}/>}</span>;
+const Chip = ({on,children,style,...p}) => <button type="button" aria-pressed={!!on} {...p} style={{minHeight:44,padding:"4px 15px",borderRadius:15,boxSizing:"border-box",border:`1.5px solid ${on?C.green:C.edge}`,background:on?C.green:"transparent",color:on?C.ivory:C.text,fontSize:15,fontWeight:500,textAlign:"center",overflowWrap:"anywhere",...style}}>{children}</button>;
+const Chips = ({label,children}) => <div role="group" aria-label={label} style={{display:"flex",flexWrap:"wrap",gap:8}}>{children}</div>;
+const Problem = ({children}) => <div role="alert" style={{fontSize:14,color:C.red,textAlign:"center",minHeight:20}}>{children}</div>;
 
-// FIX #4: Icon now accepts and applies a `style` prop — rotated chevrons
-// (period navigator, settings accordion) actually rotate.
-const Icon = ({name,size=22,color="currentColor",strokeWidth=1.4,style}) => {
-  const s={width:size,height:size,display:"block",...style};
-  const paths={
-    home:    <><path d="M3 10.5L12 3l9 7.5V21a1 1 0 01-1 1H15v-5h-6v5H4a1 1 0 01-1-1V10.5z" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinejoin="round"/></>,
-    spending:<><circle cx="12" cy="12" r="9" fill="none" stroke={color} strokeWidth={strokeWidth}/><path d="M12 6v2m0 8v2M9 9.5h4.5a1.5 1.5 0 010 3h-3a1.5 1.5 0 000 3H15" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round"/></>,
-    budget:  <><rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke={color} strokeWidth={strokeWidth}/><path d="M3 9h18M9 3v18" fill="none" stroke={color} strokeWidth={strokeWidth}/></>,
-    savings: <><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round"/></>,
-    wishlist:<><path d="M20.84 4.61a5.5 5.5 0 00-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 00-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 000-7.78z" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinejoin="round"/></>,
-    settings:<><circle cx="12" cy="12" r="3" fill="none" stroke={color} strokeWidth={strokeWidth}/><path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09A1.65 1.65 0 009 19.4a1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06A1.65 1.65 0 004.68 15a1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09A1.65 1.65 0 004.6 9a1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06A1.65 1.65 0 009 4.68a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06A1.65 1.65 0 0019.4 9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z" fill="none" stroke={color} strokeWidth={strokeWidth}/></>,
-    plus:    <><path d="M12 5v14M5 12h14" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round"/></>,
-    close:   <><path d="M18 6L6 18M6 6l12 12" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round"/></>,
-    chevron: <><path d="M9 18l6-6-6-6" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round"/></>,
-    trash:   <><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round"/></>,
-    edit:    <><path d="M11 4H4a2 2 0 00-2 2v14a2 2 0 002 2h14a2 2 0 002-2v-7" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round"/><path d="M18.5 2.5a2.121 2.121 0 013 3L12 15l-4 1 1-4 9.5-9.5z" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round"/></>,
-    repeat:  <><path d="M17 1l4 4-4 4" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round"/><path d="M3 11V9a4 4 0 014-4h14M7 23l-4-4 4-4" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round"/><path d="M21 13v2a4 4 0 01-4 4H3" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round"/></>,
-    transfer:<><path d="M5 12h14M15 6l6 6-6 6" fill="none" stroke={color} strokeWidth={strokeWidth} strokeLinecap="round" strokeLinejoin="round"/></>,
-  };
-  return <svg viewBox="0 0 24 24" style={s}>{paths[name]}</svg>;
+// ─── Fields (16px text, so an iPhone doesn't zoom in) ─────────────────────────
+const FIELD = {background:C.field,border:`1.5px solid ${C.edge}`,borderRadius:16,width:"100%",boxSizing:"border-box",height:50,padding:"0 16px",font:"inherit",color:C.text};
+const Labelled = ({label,children}) => <label style={{display:"block",minWidth:0}}><span style={{display:"block",fontSize:14,color:C.grey,marginBottom:5}}>{label}</span>{children}</label>;
+const TextField  = ({label,value,onChange,...p}) => <Labelled label={label}><input value={value} maxLength={60} onChange={e=>onChange(e.target.value)} {...p} style={FIELD}/></Labelled>;
+const cleanMoney = t => t.replace(/[^\d.,\s]/g,"").slice(0,12);
+const MoneyField = ({label,value,onChange,placeholder="0",...p}) => <Labelled label={label}><input value={value} inputMode="decimal" autoComplete="off" placeholder={placeholder} onChange={e=>onChange(cleanMoney(e.target.value))} {...p} style={FIELD}/></Labelled>;
+const WholeField = ({label,value,onChange,placeholder="0",...p}) => <Labelled label={label}><input value={value} inputMode="numeric" autoComplete="off" placeholder={placeholder} onChange={e=>onChange(e.target.value.replace(/\D/g,"").slice(0,5))} {...p} style={FIELD}/></Labelled>;
+const SelectField = ({label,value,onChange,options}) => { // options: text or [value,text]
+  const all = options.map(o=>Array.isArray(o)?o:[o,o]);
+  if (!all.some(o=>o[0]===value)) all.unshift([value,value]); // never silently change a category that was removed
+  return <Labelled label={label}><span style={{position:"relative",display:"block"}}>
+    <select value={value} onChange={e=>onChange(e.target.value)} style={{...FIELD,appearance:"none",WebkitAppearance:"none",paddingRight:44}}>{all.map(([v,t])=><option key={v} value={v}>{t}</option>)}</select>
+    <span style={{position:"absolute",right:14,top:15,pointerEvents:"none"}}><Icon name="down" w={1.8}/></span>
+  </span></Labelled>;
 };
+const Two = ({children}) => <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:10}}>{children}</div>;
 
-const Backdrop = ({open,onClose}) => (
-  <div onClick={onClose} style={{position:"fixed",inset:0,background:"rgba(46,37,32,0.4)",zIndex:200,opacity:open?1:0,pointerEvents:open?"auto":"none",transition:"opacity 0.22s"}}/>
-);
-const Sheet = ({open,onClose,title,children}) => (
-  <>
-    <Backdrop open={open} onClose={onClose}/>
-    <div style={{position:"fixed",left:0,right:0,bottom:0,zIndex:201,background:T.cream,borderRadius:"20px 20px 0 0",padding:"0 20px 44px",transform:open?"translateY(0)":"translateY(105%)",transition:"transform 0.28s cubic-bezier(0.32,0.72,0,1)",maxHeight:"88dvh",overflowY:"auto"}}>
-      <div style={{width:36,height:4,background:T.border,borderRadius:100,margin:"14px auto 18px"}}/>
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:20}}>
-        {title&&<h3 style={{fontFamily:T.serif,fontStyle:"italic",fontWeight:300,fontSize:22,color:T.ink}}>{title}</h3>}
-        <button onClick={onClose} style={{background:"none",border:"none",cursor:"pointer",padding:4,marginLeft:"auto"}}>
-          <Icon name="close" size={20} color={T.inkLight}/>
-        </button>
-      </div>
+// Today, Yesterday, or a day picked from a calendar. Future days can't be picked.
+function DateChips({value,onChange,today}) {
+  const [month,setMonth] = useState(null); // first of the month shown, null = closed
+  const yday = addDays(today,-1), other = value!==today && value!==yday;
+  const move = n => { const d = localDate(month); d.setMonth(d.getMonth()+n); setMonth(toLocalISO(d)); };
+  const newest = month!=null && month.slice(0,7)>=today.slice(0,7);
+  let cells = [];
+  if (month) {
+    const d = localDate(month), lead = (d.getDay()+6)%7, count = new Date(d.getFullYear(),d.getMonth()+1,0).getDate();
+    cells = [...Array(lead).fill(null), ...Array.from({length:count},(_,i)=>addDays(month,i))];
+  }
+  const arrow = {width:44,height:44,display:"flex",alignItems:"center",justifyContent:"center"};
+  return <>
+    <div role="group" aria-label="When" style={{display:"grid",gridTemplateColumns:"repeat(3,minmax(0,1fr))",gap:8}}>
+      <Chip on={value===today} style={{padding:4}} onClick={()=>onChange(today)}>Today</Chip>
+      <Chip on={value===yday}  style={{padding:4}} onClick={()=>onChange(yday)}>Yesterday</Chip>
+      <Chip on={other}         style={{padding:4}} onClick={()=>setMonth((value>today?today:value).slice(0,8)+"01")}>{other?dayMonth(value):"Other day"}</Chip>
+    </div>
+    {month && <div style={{position:"fixed",inset:0,zIndex:20,background:"rgba(16,39,31,0.6)",display:"flex",flexDirection:"column"}}>
+      <button type="button" aria-label="Close the calendar" onClick={()=>setMonth(null)} style={{flex:1}}/>
+      <section role="dialog" aria-label="Choose a date" style={{width:"100%",maxWidth:480,margin:"0 auto",boxSizing:"border-box",background:C.ivory,borderRadius:"30px 30px 0 0",padding:"18px 20px calc(24px + env(safe-area-inset-bottom))"}}>
+        <div style={{...ROW,paddingBottom:12}}>
+          <button type="button" aria-label="Previous month" onClick={()=>move(-1)} style={arrow}><Icon name="left" size={22}/></button>
+          <H2 size={28} aria-live="polite">{localDate(month).toLocaleDateString("en-GB",{month:"long",year:"numeric"})}</H2>
+          <button type="button" aria-label="Next month" disabled={newest} onClick={()=>move(1)} style={{...arrow,opacity:newest?0.3:1}}><Icon name="right" size={22}/></button>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"repeat(7,minmax(0,1fr))",rowGap:2,justifyItems:"center"}}>
+          {["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].map(d=><span key={d} style={{fontSize:13,color:C.grey,paddingBottom:4}}>{d}</span>)}
+          {cells.map((iso,i)=>iso===null ? <span key={i}/> :
+            <button type="button" key={i} disabled={iso>today} aria-pressed={iso===value} aria-label={localDate(iso).toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric"})+(iso===today?", today":"")}
+              onClick={()=>{onChange(iso);setMonth(null);}} style={{width:44,maxWidth:"100%",height:44,boxSizing:"border-box",borderRadius:15,textAlign:"center",
+              border:`1.5px solid ${iso===value||iso===today?C.green:"transparent"}`,background:iso===value?C.green:"transparent",color:iso===value?C.ivory:iso>today?"#A8978A":C.text,fontWeight:iso===value||iso===today?600:400}}>{+iso.slice(8)}</button>)}
+        </div>
+      </section>
+    </div>}
+  </>;
+}
+
+// ─── Windows ──────────────────────────────────────────────────────────────────
+function Sheet({title,onClose,children,small,top}) {
+  const ref = useRef(null);
+  useEffect(()=>{ ref.current?.focus({preventScroll:true}); },[]);
+  return <div aria-hidden={top?undefined:true} style={{position:"fixed",inset:0,zIndex:10,background:C.dark,display:"flex",flexDirection:"column",justifyContent:"flex-end",paddingTop:"calc(14px + env(safe-area-inset-top))"}}>
+    <div role="dialog" aria-modal="true" aria-label={title} ref={ref} tabIndex={-1} style={{flex:small?"0 1 auto":1,minHeight:0,overflowY:"auto",overscrollBehavior:"contain",width:"100%",maxWidth:480,margin:"0 auto",boxSizing:"border-box",background:C.ivory,
+      borderRadius:"30px 30px 0 0",padding:"14px 20px calc(26px + env(safe-area-inset-bottom))",outline:"none",...COL(16)}}>
+      <div style={ROW}><h1 style={{margin:0,minWidth:0,overflowWrap:"anywhere",...SERIF,fontStyle:"italic",fontSize:32,lineHeight:1.05}}>{title}</h1>
+        <button type="button" aria-label="Close" onClick={onClose} style={{width:44,height:44,flex:"none",display:"flex",alignItems:"center",justifyContent:"flex-end"}}><Icon name="close" size={24}/></button></div>
       {children}
     </div>
-  </>
-);
-const Popup = ({open,onClose,title,children}) => (
-  <>
-    <Backdrop open={open} onClose={onClose}/>
-    <div style={{position:"fixed",left:"50%",top:"50%",zIndex:301,transform:open?"translate(-50%,-50%) scale(1)":"translate(-50%,-50%) scale(0.96)",opacity:open?1:0,pointerEvents:open?"auto":"none",transition:"all 0.2s ease",background:T.cream,borderRadius:18,padding:"24px 20px",width:"calc(100% - 40px)",maxWidth:400}}>
-      <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:20}}>
-        {title&&<h3 style={{fontFamily:T.serif,fontStyle:"italic",fontWeight:300,fontSize:22,color:T.ink}}>{title}</h3>}
-        <button onClick={onClose} style={{background:"none",border:"none",cursor:"pointer",padding:4}}><Icon name="close" size={20} color={T.inkLight}/></button>
-      </div>
-      {children}
-    </div>
-  </>
-);
+  </div>;
+}
+const Push  = () => <div style={{flex:1}}/>;
+const Stack = ({children}) => <div style={COL(10)}>{children}</div>;
 
-const hasHinted = { current: false };
-function SwipeableRow({ onEdit, onDelete, children, hintOnMount=false }) {
-  const [offset, setOffset] = useState(0);
-  const [swiped, setSwiped] = useState(false);
-  const startX = useRef(null);
-  const ACTION_W = 130;
+const Ask = ({a,w,...s}) => <Sheet {...s} small title={w.title}>
+  <p style={{margin:0,fontSize:17}}>{w.text}</p>
+  <Stack><Btn kind={w.red===false?"main":"redfill"} onClick={w.onYes}>{w.yes}</Btn><Btn kind="line" onClick={s.onClose}>{w.no||"Keep it"}</Btn></Stack>
+</Sheet>;
 
-  useEffect(() => {
-    if (!hintOnMount || hasHinted.current) return;
-    hasHinted.current = true;
-    const t1 = setTimeout(() => setOffset(-52), 700);
-    const t2 = setTimeout(() => setOffset(0),   1250);
-    return () => { clearTimeout(t1); clearTimeout(t2); };
-  }, [hintOnMount]);
-
-  function onTouchStart(e) { startX.current = e.touches[0].clientX; }
-  function onTouchMove(e) {
-    if (startX.current===null) return;
-    const dx = e.touches[0].clientX - startX.current;
-    if (dx<0) setOffset(Math.max(dx,-ACTION_W));
+function AddWin({a,w,...s}) {
+  const [f,setF] = useState(()=>({type:"Expense",amount:"",cat:a.cats[0]||"Other",goal:null,name:"",date:a.today,...w.start}));
+  const [more,setMore] = useState(false), [err,setErr] = useState(""), [done,setDone] = useState(false);
+  const [wish,setWish] = useState(w.wish||null);
+  const set = o => { setErr(""); setF(x=>({...x,...o})); };
+  // The five categories you use most come first; the order stays put while the window is open
+  const order = useMemo(()=>{ const n={}; a.spending.forEach(x=>{ if(isExpense(x)) n[x.category]=(n[x.category]||0)+1; }); return [...a.cats].sort((p,q)=>(n[q]||0)-(n[p]||0)); },[]);
+  const list = order.includes(f.cat) ? order : [f.cat,...order];
+  const shown = more||list.length<=6 ? list : list.filter((c,i)=>i<5||c===f.cat);
+  const amt = money(f.amount), exp = f.type==="Expense", sav = f.type===TRANSFER;
+  const per = a.period(f.date), past = per.start<a.now.start;
+  const left = past ? a.available : round2(a.available-amt), color = n => n<0?C.red:C.text;
+  const over = n => n<0 ? fmt(-n)+" over" : fmt(n);
+  const goal = sav && a.goals.find(g=>g.id===f.goal);
+  const rows = [];
+  if (goal) { const now=goalPct(goal), then=goalPct({...goal,current:goal.current+amt}); rows.push([goal.name, now===then?`${now}%`:`${then}%, was ${now}%`, C.green]); }
+  if (past) rows.push(["Counts in",per.label],["Available to spend",fmt(a.available)+", no change",color(a.available)]);
+  else {
+    if (exp) {
+      const b = a.budget.find(x=>x.kind==="spending"&&x.cats.includes(f.cat));
+      const bl = b ? round2(bucketEuros(b,a.pay)-bucketUsed(b,a.nowItems,a.bills)-amt) : 0;
+      rows.push(b ? [b.label, bl<0?fmt(-bl)+" over":fmt(bl)+" left", color(bl)] : [f.cat,"not in a bucket yet"]);
+    } else {
+      const bs = a.budget.filter(x=>x.kind===(sav?"savings":"investment")), plan = sumAmt(bs.map(x=>({amount:bucketEuros(x,a.pay)})));
+      const moved = round2(sumAmt(a.nowItems.filter(x=>x.type===f.type))+amt);
+      rows.push([(sav?"Savings":"Investments")+" this period", plan?`${fmt(moved)} of ${fmt(plan)}`:fmt(moved)]);
+    }
+    rows.push(["Available to spend",over(left),color(left)]);
+    if (a.available>0 && left>0) rows.push(["Until payday",`${a.perDay(left)} a day, was ${a.perDay(a.available)}`]);
   }
-  function onTouchEnd() {
-    if (offset < -ACTION_W/2) { setOffset(-ACTION_W); setSwiped(true); }
-    else { setOffset(0); setSwiped(false); }
-    startX.current = null;
-  }
-  function close() { setOffset(0); setSwiped(false); }
-
-  return (
-    <div style={{position:"relative",overflow:"hidden",borderRadius:14}}>
-      <div style={{position:"absolute",right:0,top:0,bottom:0,width:ACTION_W,display:"flex"}}>
-        <button onClick={()=>{close();onEdit();}} style={{flex:1,background:T.sand,border:"none",cursor:"pointer",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:4}}>
-          <Icon name="edit" size={16} color={T.ink}/>
-          <span style={{fontFamily:T.sans,fontSize:10,color:T.ink,fontWeight:500}}>Edit</span>
-        </button>
-        <button onClick={()=>{close();onDelete();}} style={{flex:1,background:T.clay,border:"none",cursor:"pointer",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:4,borderRadius:"0 14px 14px 0"}}>
-          <Icon name="trash" size={16} color={T.white}/>
-          <span style={{fontFamily:T.sans,fontSize:10,color:T.white,fontWeight:500}}>Delete</span>
-        </button>
-      </div>
-      <div
-        onTouchStart={onTouchStart} onTouchMove={onTouchMove} onTouchEnd={onTouchEnd}
-        onClick={swiped?close:undefined}
-        style={{transform:`translateX(${offset}px)`,transition:startX.current?'none':'transform 0.32s ease',position:"relative",zIndex:1}}
-      >
-        {children}
-      </div>
+  const save = () => {
+    if (!amt) { setErr(parseNum(f.amount)>=10000000?"That amount is too big.":"Type an amount first."); return; }
+    a.addTx({type:f.type,amount:amt,category:exp?f.cat:sav?"Savings":"Investments",name:f.name,date:f.date,goalId:goal?goal.id:""}, wish);
+    setDone(true);
+  };
+  if (done) return <Sheet {...s} title="Add">
+    <div aria-live="polite" style={{flex:1,...COL(10),justifyContent:"center",textAlign:"center"}}>
+      {a.saveFailed ? <><H2 size={38} style={{color:C.red}}>Not saved</H2><p style={{margin:0,fontSize:17}}>Your phone couldn’t store this. Back up now, before you close the app.</p><Btn onClick={a.backUp}>Back up now</Btn></> :
+      <><span style={{alignSelf:"center",color:C.green}}><Icon name="tick" size={44}/></span><H2 size={38}>Saved.</H2>
+        <p style={{margin:0,fontSize:17,textWrap:"balance"}}>{a.available<0 ? `That’s ${fmt(-a.available)} more than you have until payday.` : `You have ${fmt(a.available)} until payday, ${a.perDay(a.available)} a day.`}</p></>}
     </div>
-  );
+    <Btn onClick={s.onClose}>Done</Btn>
+    <Btn kind="text" onClick={()=>{setF(x=>({...x,amount:"",name:"",goal:null,type:"Expense",date:a.today}));setWish(null);setDone(false);}}>Add another</Btn>
+  </Sheet>;
+  return <Sheet {...s} title="Add">
+    <div role="group" aria-label="Type" style={{background:C.stone,borderRadius:18,padding:4,display:"grid",gridTemplateColumns:"repeat(3,minmax(0,1fr))"}}>
+      {[["Expense","Expense"],[TRANSFER,"Savings"],[INVEST,"Investment"]].map(([t,n])=><button type="button" key={t} aria-pressed={f.type===t} onClick={()=>set({type:t})} style={{height:44,borderRadius:15,textAlign:"center",fontWeight:500,background:f.type===t?C.green:"transparent",color:f.type===t?C.ivory:C.text}}>{n}</button>)}
+    </div>
+    <label style={{display:"flex",alignItems:"center",justifyContent:"center",gap:2,borderBottom:`1.5px solid ${C.edge}`,...SERIF,fontSize:f.amount.length>7?46:64,lineHeight:1,color:exp?C.plum:C.green}}>
+      <span>€</span><input aria-label="Amount in euros" value={f.amount} onChange={e=>set({amount:cleanMoney(e.target.value)})} inputMode="decimal" autoComplete="off" placeholder="0"
+        style={{font:"inherit",color:"inherit",background:"none",border:0,padding:0,height:68,width:`${Math.max(1,f.amount.length)*0.52+0.1}em`,fontVariantNumeric:"inherit"}}/></label>
+    <section aria-live="polite" style={{background:C.stone,borderRadius:24,padding:"14px 18px 5px"}}>
+      <H2 size={28} style={{paddingBottom:10,color:!amt?C.grey:exp?C.plum:C.green}}>{!amt?"Type an amount to see what it takes.":!exp?"You’re paying yourself first":a.rate>0?a.hours(amt)+" of your work":"What it takes"}</H2>
+      {amt>0 && rows.map(([l,v,c])=><div key={l} style={{...ROW,borderTop:`1px solid ${C.stoneLine}`,padding:"9px 0",fontSize:15}}><span style={{minWidth:0,overflowWrap:"anywhere"}}>{l}</span><span style={{fontWeight:500,textAlign:"right",color:c||C.text}}>{v}</span></div>)}
+    </section>
+    {exp && <Chips label="Category">{shown.map(c=><Chip key={c} on={c===f.cat} onClick={()=>set({cat:c})}>{c}</Chip>)}{shown.length<list.length && <Chip style={{border:"1.5px solid transparent",color:C.green}} onClick={()=>setMore(true)}>More</Chip>}</Chips>}
+    {sav && a.goals.length>0 && <Chips label="Goal">{a.goals.map(g=><Chip key={g.id} on={g.id===f.goal} onClick={()=>set({goal:g.id})}>{g.name}</Chip>)}<Chip on={!goal} onClick={()=>set({goal:null})}>No goal</Chip></Chips>}
+    {!sav && <TextField label="What was it? (optional)" value={f.name} onChange={v=>set({name:v})}/>}
+    <DateChips value={f.date} onChange={d=>set({date:d})} today={a.today}/>
+    <div>{err ? <Problem>{err}</Problem> : <div style={{fontSize:14,color:C.grey,textAlign:"center",minHeight:20}}>{wish?`Saving this takes ${wish.name} off your wishlist.`:""}</div>}
+      <Btn style={{width:"100%"}} onClick={save}>{exp?"Save expense":sav?"Move to savings":"Save investment"}</Btn></div>
+  </Sheet>;
 }
 
-function EmptyState({emoji,title,subtitle,action,onAction}) {
-  return (
-    <div style={{textAlign:"center",padding:"48px 20px",display:"grid",gap:12}}>
-      <div style={{fontSize:40}}>{emoji}</div>
-      <div style={{fontFamily:T.serif,fontStyle:"italic",fontSize:20,color:T.ink}}>{title}</div>
-      <div style={{fontFamily:T.sans,fontSize:13,color:T.inkLight,lineHeight:1.6}}>{subtitle}</div>
-      {action&&<Btn variant="primary" style={{margin:"8px auto 0"}} icon="plus" onClick={onAction}>{action}</Btn>}
-    </div>
-  );
+function EditWin({a,w,...s}) {
+  const tx = a.spending.find(x=>x.id===w.id);
+  const [f,setF] = useState(()=>tx&&{name:tx.name,amount:toText(tx.amount),date:tx.date,cat:tx.category,goal:tx.goalId||""}), [err,setErr] = useState("");
+  if (!tx) return null;
+  const set = o => { setErr(""); setF(x=>({...x,...o})); }, exp = isExpense(tx), word = exp?"expense":tx.type===TRANSFER?"savings":"investment";
+  const save = () => { const amount = money(f.amount); if (!amount) { setErr("Type an amount above zero."); return; }
+    a.editTx(tx,{name:f.name.trim()||f.cat,amount,date:f.date,category:f.cat,goalId:f.goal}); s.onClose(); };
+  const b = a.budget.find(x=>x.kind==="spending"&&x.cats.includes(tx.category)), goal = !exp && a.goals.find(g=>String(g.id)===String(tx.goalId));
+  return <Sheet {...s} title={`Change ${word}`}>
+    <TextField label="What was it?" value={f.name} onChange={v=>set({name:v})}/>
+    <MoneyField label="Amount, €" value={f.amount} onChange={v=>set({amount:v})}/>
+    {exp ? <SelectField label="Category" value={f.cat} onChange={v=>set({cat:v})} options={a.cats}/>
+         : a.goals.length>0 && <SelectField label="Goal" value={String(goal?f.goal:f.goal&&a.goals.some(g=>String(g.id)===String(f.goal))?f.goal:"")} onChange={v=>set({goal:v})} options={[["","No goal"],...a.goals.map(g=>[String(g.id),g.name])]}/>}
+    <DateChips value={f.date} onChange={d=>set({date:d})} today={a.today}/>
+    <Push/><Problem>{err}</Problem>
+    <Stack><Btn onClick={save}>Save changes</Btn>
+      <Btn kind="red" onClick={()=>a.open("ask",{title:`Delete this ${exp?"expense":word==="savings"?"transfer":word}?`,yes:"Delete",
+        text:`${tx.name}, ${fmt(tx.amount)}. `+(goal?`${goal.name} goes down by the same amount.`:exp&&b&&a.period(tx.date).start===a.now.start?`The money goes back to ${b.label}.`:"It disappears from your spending."),
+        onYes:()=>{a.deleteTx(tx);a.close(2);a.say("Deleted");}})}>Delete {word==="savings"?"transfer":word}</Btn></Stack>
+  </Sheet>;
 }
 
-function Toast({message,visible}) {
-  return (
-    <div style={{
-      position:"fixed",bottom:90,left:"50%",transform:`translateX(-50%) translateY(${visible?0:16}px)`,
-      opacity:visible?1:0,transition:"all 0.25s ease",zIndex:500,pointerEvents:"none",
-      background:T.ink,color:T.white,borderRadius:100,padding:"10px 20px",
-      fontFamily:T.sans,fontSize:13,fontWeight:500,width:"max-content",maxWidth:"calc(100vw - 32px)",textAlign:"center",
-      boxShadow:"0 4px 20px rgba(70,49,38,0.25)",display:"flex",alignItems:"center",gap:8,
-    }}>
-      {message}
-    </div>
-  );
+const AllWin = ({a,w,...s}) => { const p=a.period(w.day), items=a.itemsIn(p); return <Sheet {...s} title={p.label}>
+  <div style={{...ROW,alignItems:"baseline"}}><Big color={C.plum}>{fmt(sumAmt(items.filter(isExpense)))}</Big><span style={{color:C.grey}}>{plural(items.filter(isExpense).length,"expense","expenses")}</span></div>
+  <TxList a={a} items={items}/>
+</Sheet>; };
+const TxList = ({a,items,inline}) => <div>{items.length===0 ? <Note>Nothing here yet.</Note> : items.map((x,i)=>
+  <Row key={x.id} title={x.name} inline={inline} last={i===items.length-1} value={fmt(x.amount)} onClick={()=>a.open("edit",{id:x.id})}
+    sub={inline ? relDay(x.date,a.today)+(isExpense(x)?"":x.type===TRANSFER?", savings":", invested") : `${x.category}, ${relDay(x.date,a.today)}`}/>)}</div>;
+
+const BillsWin = ({a,w,...s}) => <Sheet {...s} title="Bills">
+  <div style={{...ROW,alignItems:"baseline"}}><Big>{fmt(sumAmt(a.bills))}</Big><span style={{color:C.grey}}>every month</span></div>
+  {a.bills.length>0 && <div>{a.bills.map((r,i)=><Row key={r.id} title={r.name} sub={`${nth(Math.round(r.dayOfMonth)||1)}, ${r.category}`} value={fmt(r.amount)} last={i===a.bills.length-1} onClick={()=>a.open("bill",{id:r.id})}/>)}</div>}
+  <Note>This comes off your salary first, so “available to spend” is always yours.</Note>
+  <Push/><Btn onClick={()=>a.open("bill",{})}><Icon name="plus" size={18} w={2}/>Add a bill</Btn>
+</Sheet>;
+
+function BillWin({a,w,...s}) {
+  const bill = w.id!=null ? a.bills.find(r=>r.id===w.id) : null;
+  const [f,setF] = useState(()=>bill?{name:bill.name,amount:toText(bill.amount),day:String(bill.dayOfMonth),cat:bill.category}:{name:"",amount:"",day:"",cat:a.cats.includes("Home")?"Home":a.cats[0]||"Other"}), [err,setErr] = useState("");
+  const set = o => { setErr(""); setF(x=>({...x,...o})); };
+  const save = () => { const amount=money(f.amount), day=parseInt(f.day,10);
+    if (!f.name.trim()) return setErr("Give the bill a name."); if (!amount) return setErr("Type an amount above zero."); if (!(day>=1&&day<=31)) return setErr("Type a day from 1 to 31.");
+    a.saveBill(bill,{name:f.name.trim(),amount,dayOfMonth:Math.min(28,day),category:f.cat}); s.onClose(); };
+  return <Sheet {...s} title={bill?"Change bill":"New bill"}>
+    <TextField label="Name" placeholder="Rent, phone, Netflix" value={f.name} onChange={v=>set({name:v})}/>
+    <Two><MoneyField label="Amount, €" value={f.amount} onChange={v=>set({amount:v})}/><WholeField label="Day of the month" placeholder="1" value={f.day} onChange={v=>set({day:v})}/></Two>
+    <SelectField label="Category" value={f.cat} onChange={v=>set({cat:v})} options={a.cats}/>
+    <Note>Days 29 to 31 count as the 28th, so no month is skipped.</Note>
+    <Push/><Problem>{err}</Problem>
+    <Stack><Btn onClick={save}>{bill?"Save changes":"Save bill"}</Btn>
+      {bill && <Btn kind="red" onClick={()=>a.open("ask",{title:"Delete this bill?",yes:"Delete",text:`${bill.name}, ${fmt(bill.amount)} a month. You’ll have that much more to spend, so only delete it if you’ve stopped paying it.`,onYes:()=>{a.deleteBill(bill);a.close(2);a.say("Bill deleted");}})}>Delete bill</Btn>}</Stack>
+  </Sheet>;
 }
 
-// ─── Main App ─────────────────────────────────────────────────────────────────
-export default function MeFirst() {
-  const [tab,   setTab]   = useState("home");
-  const [ready, setReady] = useState(false);
+function BudgetWin({a,w,...s}) {
+  const [unit,setUnit] = useState("€"), [typed,setTyped] = useState({}); // typed: {bucketId:{u,t}}
+  const val = b => { const t=typed[b.id]; if (!t) return bucketEuros(b,a.pay); const n=parseNum(t.t)||0; return t.u==="€"?n:a.pay*n/100; };
+  const pc  = b => { const t=typed[b.id]; if (!t) return bucketPct(b,a.pay); const n=parseNum(t.t)||0; return t.u==="%"?n:a.pay>0?n/a.pay*100:0; };
+  const left = round2(a.pay-a.budget.reduce((x,b)=>x+val(b),0)), near = Math.abs(left)<1;
+  const save = () => { a.setBudget(bs=>bs.map(b=>typed[b.id]?setBucket(b,typed[b.id].u,parseNum(typed[b.id].t)||0,a.pay):b)); s.onClose(); a.say("Budget saved"); };
+  return <Sheet {...s} title="Edit budget">
+    <div style={ROW}><div aria-live="polite"><div style={{fontSize:15,color:C.grey}}>{left<=-1?"More than your salary by":"Left to plan"}</div><Big color={left<=-1?C.red:C.green}>{near?"€0":fmt(Math.round(Math.abs(left)))}</Big></div>
+      <div role="group" aria-label="Type in" style={{background:C.stone,borderRadius:18,padding:4,display:"grid",gridTemplateColumns:"56px 56px"}}>{["€","%"].map(u=><button type="button" key={u} aria-label={u==="€"?"Euros":"Percent"} aria-pressed={unit===u} onClick={()=>setUnit(u)} style={{height:44,borderRadius:15,textAlign:"center",fontSize:18,fontWeight:500,background:unit===u?C.green:"transparent",color:unit===u?C.ivory:C.text}}>{u}</button>)}</div></div>
+    {!(a.pay>0) && <Note color={C.red}>Add your salary in Settings first. Percentages need it.</Note>}
+    <div>{a.budget.map(b=>{ const t=typed[b.id], e=unit==="€"; return <div key={b.id} style={{borderTop:`1px solid ${C.line}`,minHeight:68,display:"grid",gridTemplateColumns:"minmax(0,1fr) 104px 52px",alignItems:"center",gap:10}}>
+      <button type="button" onClick={()=>a.open("bucket",{id:b.id,start:t,onSaved:()=>setTyped(({[b.id]:_,...rest})=>rest)})} style={{...SERIF,fontStyle:"italic",fontSize:24,lineHeight:1.1,padding:"12px 0",textAlign:"left",overflowWrap:"anywhere",textDecoration:"underline",textDecorationThickness:1,textDecorationColor:"#B9A38F",textUnderlineOffset:5}}>{b.label}</button>
+      <input aria-label={`${b.label}, ${e?"euros":"percent"}`} inputMode="decimal" autoComplete="off" value={t&&t.u===unit?t.t:e?numText(val(b)):pctText(pc(b))} onChange={x=>{const v=cleanMoney(x.target.value);setTyped(y=>({...y,[b.id]:{u:unit,t:v}}));}} style={{...FIELD,height:48,padding:"0 12px",textAlign:"right",fontSize:18,fontWeight:500}}/>
+      <span style={{textAlign:"right",fontSize:15,color:C.grey}}>{e?pctText(pc(b))+"%":fmt(Math.round(val(b)))}</span></div>; })}</div>
+    <Note>Tap a bucket’s name to choose what goes in it.</Note>
+    <Push/><Btn onClick={save}>Save budget</Btn>
+  </Sheet>;
+}
+// Typed in euros, a bucket keeps its euros when your salary changes. Typed in percent, it keeps its share.
+function setBucket(b, unit, n, pay) {
+  const {eur, ...rest} = b; n = Math.max(0,n);
+  return unit==="€" ? {...rest, eur:round2(n), pct:pay>0?n/pay*100:b.pct} : {...rest, pct:n};
+}
+function BucketWin({a,w,...s}) {
+  const b = a.budget.find(x=>x.id===w.id);
+  const [name,setName] = useState(b?.label||""), [amt,setAmt] = useState(w.start||null), [mine,setMine] = useState(b?.cats||[]), [err,setErr] = useState("");
+  if (!b) return null;
+  const n = amt ? parseNum(amt.t)||0 : 0, eur = amt ? (amt.u==="€"?n:a.pay*n/100) : bucketEuros(b,a.pay), pct = amt ? (amt.u==="%"?n:a.pay>0?n/a.pay*100:0) : bucketPct(b,a.pay);
+  const others = [...a.cats.filter(c=>!mine.includes(c))], where = c => a.budget.find(x=>x.id!==b.id&&x.cats.includes(c))?.label||"no bucket";
+  const save = () => { if (!name.trim()) return setErr("Give the bucket a name.");
+    a.setBudget(bs=>bs.map(x=>x.id===b.id ? {...(amt?setBucket(x,amt.u,n,a.pay):x),label:name.trim(),cats:b.kind==="spending"?mine:x.cats} : {...x,cats:x.cats.filter(c=>!mine.includes(c))}));
+    w.onSaved?.(); s.onClose(); a.say("Bucket saved"); };
+  return <Sheet {...s} title={b.label}>
+    <TextField label="Name" value={name} onChange={v=>{setErr("");setName(v);}}/>
+    <Two><MoneyField label="Euros" value={amt?.u==="€"?amt.t:numText(eur)} onChange={t=>setAmt({u:"€",t})}/><MoneyField label="Percent of salary" value={amt?.u==="%"?amt.t:pctText(pct)} onChange={t=>setAmt({u:"%",t})}/></Two>
+    {b.kind!=="spending" ? <Note>This fills by itself when you {b.kind==="savings"?"move money to savings":"add an investment"}, so it needs no categories.</Note> : <>
+      <H2 size={25}>Counts here</H2>{mine.length ? <Chips label="Counts here">{mine.map(c=><Chip key={c} on aria-label={`Take ${c} out of this bucket`} onClick={()=>setMine(m=>m.filter(x=>x!==c))}>{c}</Chip>)}</Chips> : <Note>Nothing yet. Tap a category below.</Note>}
+      {others.length>0 && <><H2 size={25}>Counts somewhere else</H2><Chips label="Counts somewhere else">{others.map(c=><Chip key={c} aria-label={`Move ${c} here, now in ${where(c)}`} onClick={()=>setMine(m=>[...m,c])}>{c}</Chip>)}</Chips></>}
+      <Note>Tap to move a category in or out. Each one can only be in one bucket.</Note></>}
+    <Push/><Problem>{err}</Problem><Btn onClick={save}>Save bucket</Btn>
+  </Sheet>;
+}
 
-  const [monthlyPay,   setMonthlyPay]   = useState(3200);
-  const [monthlyHours, setMonthlyHours] = useState(160);
-  const [paydayDay,    setPaydayDay]    = useState(6);
-  const hourlyRate = monthlyHours>0 ? monthlyPay/monthlyHours : 0;
-  const nextPayday = getNextPayday(paydayDay);
+function GoalWin({a,w,...s}) {
+  const goal = w.id!=null ? a.goals.find(g=>g.id===w.id) : null;
+  const [f,setF] = useState(()=>goal?{name:goal.name,why:text(goal.why),target:toText(goal.target),saved:toText(goal.current)}:{name:"",why:"",target:"",saved:""}), [err,setErr] = useState("");
+  // Money moved here while this window is open must show up in it
+  const was = useRef(goal?.current);
+  useEffect(()=>{ if (goal && goal.current!==was.current) { was.current=goal.current; setF(x=>({...x,saved:toText(goal.current)})); } },[goal?.current]);
+  const set = o => { setErr(""); setF(x=>({...x,...o})); }, target=money(f.target), saved=money(f.saved), go=round2(target-saved);
+  const save = () => { if (!f.name.trim()) return setErr("Give the goal a name."); if (!target) return setErr("Type a target above zero.");
+    a.saveGoal(goal,{name:f.name.trim(),why:f.why.trim(),target,current:saved}); s.onClose(); };
+  return <Sheet {...s} title={goal?"Savings goal":"New goal"}>
+    {goal && <Btn kind="line" onClick={()=>a.open("add",{start:{type:TRANSFER,goal:goal.id}})}><Icon name="plus" size={18} w={2}/>Move money here</Btn>}
+    <TextField label="Name" placeholder="Summer trip" value={f.name} onChange={v=>set({name:v})}/>
+    <TextField label="What is it for?" placeholder="A week with no phone" value={f.why} onChange={v=>set({why:v})}/>
+    <Two><MoneyField label="Target, €" value={f.target} onChange={v=>set({target:v})}/><MoneyField label="Already saved, €" value={f.saved} onChange={v=>set({saved:v})}/></Two>
+    <div aria-live="polite" style={{minHeight:22,fontWeight:500,color:C.green}}>{!target?"":go<=0?"You’ve got there.":`${goalPct({target,current:saved})}% saved, ${fmt(go)} to go`}</div>
+    <Push/><Problem>{err}</Problem>
+    <Stack><Btn onClick={save}>{goal?"Save changes":"Save goal"}</Btn>
+      {goal && <Btn kind="red" onClick={()=>a.open("ask",{title:"Delete this goal?",yes:"Delete",text:`${goal.name}, ${fmt(goal.current)} saved. The money stays in your account. Only the goal goes.`,onYes:()=>{a.deleteGoal(goal);a.close(2);a.say("Goal deleted");}})}>Delete goal</Btn>}</Stack>
+  </Sheet>;
+}
 
-  const [spendCats, setSpendCats] = useState(DEFAULT_SPEND_CATS);
+function WishWin({a,w,...s}) {
+  const [f,setF] = useState({name:"",price:"",days:"",cat:a.cats.includes("Clothing")?"Clothing":a.cats[0]||"Other"}), [err,setErr] = useState("");
+  const set = o => { setErr(""); setF(x=>({...x,...o})); }, price=money(f.price);
+  const save = () => { if (!f.name.trim()) return setErr("What do you want?"); if (!price) return setErr("Type a price above zero.");
+    a.addWish({name:f.name.trim(),price,category:f.cat,since:addDays(a.today,-(parseInt(f.days,10)||0))}); s.onClose(); a.say("Added to your wishlist"); };
+  return <Sheet {...s} title="New wish">
+    <TextField label="What do you want?" placeholder="Boots" value={f.name} onChange={v=>set({name:v})}/>
+    <Two><MoneyField label="Price, €" value={f.price} onChange={v=>set({price:v})}/><WholeField label="Days you’ve wanted it" value={f.days} onChange={v=>set({days:v})}/></Two>
+    <SelectField label="Category" value={f.cat} onChange={v=>set({cat:v})} options={a.cats}/>
+    <Card style={{borderRadius:24,padding:"16px 18px"}}><H2 size={28} aria-live="polite" style={{color:C.plum}}>{a.rate<=0?"Add your salary to see the hours.":price?a.hours(price)+" of your work":"Type a price to see the hours."}</H2></Card>
+    <Note>From here the app counts the days for you.</Note>
+    <Push/><Problem>{err}</Problem><Btn onClick={save}>Add to wishlist</Btn>
+  </Sheet>;
+}
+
+function QuizWin({a,w,...s}) {
+  const wish = a.wishlist.find(x=>x.id===w.id);
+  const [ans,setAns] = useState(()=>isObj(wish?.savedAnswers)?wish.savedAnswers:{}), [done,setDone] = useState(false);
+  if (!wish) return null;
+  const n = QUIZ.filter((_,i)=>ans[i]).length, r = wishRating(wish,a.today);
+  const why = r.ok ? "You’ve waited, and your answers say it’s worth it." : r.quiz<5 ? "Your answers don’t make a strong case for it. Give it time, or let it go."
+    : `Your answers sound good, but you’ve only wanted it for ${plural(r.days,"day","days")}. See if you still do in a while.`;
+  if (done) return <Sheet {...s} title="Do you really need it?">
+    <div aria-live="polite" style={{flex:1,...COL(14),justifyContent:"center",textAlign:"center"}}><div style={{color:C.grey}}>{wish.name}, {fmt(wish.price)}</div>
+      <H2 size={46} style={{color:r.ok?C.green:C.plum}}>{r.ok?"OK to buy":"Smart to wait"}</H2><p style={{margin:"0 auto",maxWidth:290,fontSize:17,textWrap:"balance"}}>{why}</p></div>
+    <div><Row title="Your answers" value={`${r.quiz} of 10`}/><Row title="Waited" value={r.days>=WAIT_DAYS?plural(r.days,"day","days"):`${r.days} of ${WAIT_DAYS} days`} last/></div>
+    <Stack><Btn onClick={s.onClose}>Keep it on the list</Btn><Btn kind="line" onClick={()=>a.buyWish(wish,1)}>I bought it</Btn><Btn kind="text" onClick={()=>setDone(false)}>Change my answers</Btn></Stack>
+  </Sheet>;
+  return <Sheet {...s} title="Do you really need it?">
+    <div style={{...ROW,fontSize:15,color:C.grey}}><span style={{minWidth:0,overflowWrap:"anywhere"}}>{wish.name}, {fmt(wish.price)}</span>{a.rate>0&&<span style={{flex:"none"}}>{a.hours(wish.price)} of your work</span>}</div>
+    <div>{QUIZ.map((q,i)=><div key={i} style={{borderTop:`1px solid ${C.line}`,padding:"13px 0 15px"}}><div style={{marginBottom:9,fontWeight:500}}>{q.q}</div>
+      <div role="group" aria-label={q.q} style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>{["yes","no"].map(v=><Chip key={v} on={ans[i]===v} onClick={()=>setAns(x=>({...x,[i]:v}))}>{v==="yes"?"Yes":"No"}</Chip>)}</div></div>)}</div>
+    <Push/><div><div aria-live="polite" style={{fontSize:14,color:C.grey,textAlign:"center",minHeight:26}}>{n<5?`${plural(5-n,"question","questions")} to go`:""}</div>
+      <Btn style={{width:"100%",opacity:n<5?0.5:1}} aria-disabled={n<5} onClick={()=>{ if (n===5) { a.answerQuiz(wish,ans); setDone(true); } }}>See the answer</Btn></div>
+  </Sheet>;
+}
+
+// Saves as you type. Leaving a field empty puts the saved number back.
+function LiveField({Field=MoneyField,value,onValue,parse=money,...p}) {
+  const [t,setT] = useState(null);
+  return <Field {...p} value={t??String(value||"")} onChange={v=>{ setT(v); const n=parse(v); if (n>0) onValue(n); }} onBlur={()=>setT(null)}/>;
+}
+function SettingsWin({a,w,...s}) {
+  return <Sheet {...s} title="Settings">
+    <H2 size={25}>Your pay</H2>
+    <Two><LiveField label="Salary, €" value={a.pay} onValue={a.setPay}/><LiveField label="Hours a month" value={a.workHours} onValue={a.setWorkHours} parse={t=>Math.min(744,money(t))}/></Two>
+    <Two><LiveField Field={WholeField} label="Payday, day of the month" value={a.paydayDay} onValue={a.setPaydayDay} parse={t=>Math.min(31,parseInt(t,10)||0)}/>
+      <div style={{alignSelf:"end",paddingBottom:3}}><div style={{fontSize:14,color:C.grey}}>Next payday</div><div style={{fontWeight:500}}>{localDate(a.now.end).toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"long"})}</div></div></Two>
+    <Note color={C.text}>{a.rate>0 && <>An hour of your work is worth <span style={{fontWeight:500,color:C.plum}}>€{a.rate.toFixed(2)}</span>. </>}If payday falls on a weekend, it moves to Friday.</Note>
+    <div><Row title="Bills" sub={plural(a.bills.length,"bill","bills")} value={a.bills.length?fmt(sumAmt(a.bills)):""} onClick={()=>a.open("bills")}/>
+      <Row title="Categories" sub={plural(a.cats.length,"category","categories")} onClick={()=>a.open("categories")}/>
+      <Row title="Budget" sub={plural(a.budget.length,"bucket","buckets")} onClick={()=>a.open("budget")} last/></div>
+    <H2 size={25}>Your data</H2>
+    <Note color={C.text}>Everything is only on this phone. Last backup: {a.backupText}.</Note>
+    {a.restoreError && <Problem>{a.restoreError}</Problem>}
+    <Stack><Btn onClick={a.backUp}>Back up now</Btn><Btn kind="line" onClick={a.pickFile}>Restore from a backup</Btn>
+      {a.canUndo && <Btn kind="line" onClick={()=>a.open("ask",{title:"Undo the restore?",text:"This brings back what was in the app before your last restore. Anything you added since then goes.",yes:"Undo the restore",no:"Cancel",onYes:a.undoRestore})}>Undo last restore</Btn>}
+      <Btn kind="red" onClick={()=>a.open("ask",{title:"Delete everything?",text:`All your spending, goals, wishes and bills will be gone for good. ${a.lastBackup?`Your last backup is from ${dayLong(a.lastBackup)}.`:"You have no backup."}`,yes:"Delete everything",no:"Cancel",onYes:a.eraseAll})}>Delete everything</Btn></Stack>
+  </Sheet>;
+}
+
+function CategoriesWin({a,w,...s}) {
+  const [name,setName] = useState(""), [bucket,setBucket] = useState(""), [err,setErr] = useState("");
+  const add = () => { const n=name.trim(); if (!n) return setErr("Type a name first."); if (a.cats.some(c=>c.toLowerCase()===n.toLowerCase())) return setErr("You already have that one.");
+    a.addCat(n,bucket); setName(""); setBucket(""); a.say("Category added"); };
+  const remove = c => { const used=[a.spending.some(x=>x.category===c)&&"spending",a.bills.some(x=>x.category===c)&&"bills",a.wishlist.some(x=>x.category===c)&&"wishes"].filter(Boolean);
+    if (a.cats.length===1) return a.say("You need at least one category");
+    if (used.length) return a.say(`${c} is used in your ${used.join(" and ")}, so it stays`);
+    a.open("ask",{title:`Remove ${c}?`,text:"You haven’t used it anywhere.",yes:"Remove",onYes:()=>{a.removeCat(c);a.close(1);}}); };
+  return <Sheet {...s} title="Categories">
+    <div>{a.cats.map(c=>{ const b=a.budget.find(x=>x.cats.includes(c)); return <div key={c} style={{borderTop:`1px solid ${C.line}`,minHeight:48,display:"flex",alignItems:"center",gap:10}}>
+      <span style={{flex:1,minWidth:0,fontWeight:500,overflowWrap:"anywhere"}}>{c}</span><span style={{fontSize:14,color:b?C.grey:C.text}}>{b?b.label:"No bucket yet"}</span>
+      <button type="button" aria-label={`Remove ${c}`} onClick={()=>remove(c)} style={{width:44,height:44,marginRight:-12,color:C.grey,display:"flex",alignItems:"center",justifyContent:"center"}}><Icon name="close" size={18}/></button></div>; })}</div>
+    <Card style={{borderRadius:24,padding:"16px 18px",...COL(12)}}>
+      <TextField label="New category" placeholder="Pets" maxLength={24} value={name} onChange={v=>{setErr("");setName(v);}}/>
+      <SelectField label="Bucket" value={bucket} onChange={setBucket} options={[["","No bucket yet"],...a.budget.filter(b=>b.kind==="spending").map(b=>[String(b.id),b.label])]}/>
+      {err&&<Problem>{err}</Problem>}<Btn onClick={add}>Add category</Btn></Card>
+  </Sheet>;
+}
+const WINDOWS = {ask:Ask,add:AddWin,edit:EditWin,all:AllWin,bills:BillsWin,bill:BillWin,budget:BudgetWin,bucket:BucketWin,goal:GoalWin,wish:WishWin,quiz:QuizWin,settings:SettingsWin,categories:CategoriesWin};
+
+// ─── Pages ────────────────────────────────────────────────────────────────────
+const GREEN_CARD = {background:C.green,color:C.ivory,borderRadius:26,padding:"22px 24px 20px"};
+const fit = (s,max,room,wide=0.47,share=1) => Math.min(max, Math.floor((room+share*Math.min(0,window.innerWidth-390))/(s.length*wide))); // shrink long amounts to fit, also on narrow phones
+
+// One dot per day, Monday to Sunday: gold = gone, white = today, ring = payday
+function PeriodDots({start,end,today}) {
+  const lead = (localDate(start).getDay()+6)%7, total = daysFrom(start,end), gone = daysFrom(start,today);
+  const at = i => { const c=lead+i; return [7+18*(c%7), 30+20*Math.floor(c/7)]; };
+  const [px,py] = at(total), beside = px<=61, height = py+(beside?10:26);
+  return <svg role="img" width="122" height={height} viewBox={`0 0 122 ${height}`} style={{display:"block",flex:"none"}}
+    aria-label={`Calendar of this pay period. ${plural(gone,"day has","days have")} passed and ${plural(total-gone,"day is","days are")} left until payday on ${dayLong(end)}.`}>
+    <g fontSize="12" fill={C.onGreen} textAnchor="middle">{"MTWTFSS".split("").map((d,i)=><text key={i} x={7+18*i} y="11">{d}</text>)}</g>
+    {Array.from({length:total},(_,i)=>{ const [x,y]=at(i); return <circle key={i} cx={x} cy={y} r={i===gone?6.5:i<gone?5:3} fill={i===gone?C.ivory:i<gone?C.gold:"#8FB0A3"}/>; })}
+    <circle cx={px} cy={py} r="5" fill="none" stroke={C.gold} strokeWidth="2"/>
+    <text x={beside?px+12:122} y={beside?py+4.5:py+21} textAnchor={beside?"start":"end"} fontSize="13" fill={C.ivory}>{shortDay(end)}</text>
+  </svg>;
+}
+
+// Spending per day. The curve never dips below zero or above the highest day.
+function DayChart({start,today,items}) {
+  const n = daysFrom(start,today)+1, v = Array(n).fill(0);
+  items.forEach(x=>{ const i=daysFrom(start,x.date); if (i>=0&&i<n) v[i]+=x.amount; });
+  const max = Math.max(...v), W=302, base=100, X=i=>n>1?i*W/(n-1):W/2, Y=a=>max>0?base-a/max*86:base;
+  const p = v.map((a,i)=>[X(i),Y(a)]), sl = p.slice(1).map((q,i)=>(q[1]-p[i][1])/(q[0]-p[i][0]));
+  const m = p.map((_,i)=>i===0?sl[0]||0:i===n-1?sl[n-2]:sl[i-1]*sl[i]<=0?0:2*sl[i-1]*sl[i]/(sl[i-1]+sl[i]));
+  let d = `M${p[0][0]} ${p[0][1]}`;
+  for (let i=1;i<n;i++) { const h=(p[i][0]-p[i-1][0])/3; d+=` C${(p[i-1][0]+h).toFixed(1)} ${(p[i-1][1]+m[i-1]*h).toFixed(1)} ${(p[i][0]-h).toFixed(1)} ${(p[i][1]-m[i]*h).toFixed(1)} ${p[i][0].toFixed(1)} ${p[i][1].toFixed(1)}`; }
+  const hi = v.indexOf(max), hx = X(hi), hd = addDays(start,hi);
+  return <svg role="img" width="100%" viewBox="-6 0 314 124" style={{display:"block",marginTop:12}}
+    aria-label={max>0?`Spending per day from ${dayLong(start)} to today. The highest day was ${dayLong(hd)}, ${fmt(max)}.`:"Nothing spent in this pay period yet."}>
+    <path d={`M0 ${base}H${W}`} stroke={C.edge}/>
+    {max>0 && <>{n>1 && <><path d={`${d} L${W} ${base} L0 ${base} Z`} fill={C.plum} fillOpacity="0.16"/><path d={d} fill="none" stroke={C.plum} strokeWidth="2"/></>}
+      <path d={`M${hx} 20V${base}`} stroke={C.grey} strokeDasharray="3 4"/><circle cx={hx} cy="14" r="5" fill={C.plum}/></>}
+    {hi!==n-1||max===0 ? <circle cx={X(n-1)} cy={p[n-1][1]} r="5" fill={C.ivory} stroke={C.plum} strokeWidth="2"/> : null}
+    <g fontSize="13" fill={C.grey}>
+      {(max===0||hx>85)&&n>1&&<text x="0" y="119">{shortDay(start)}</text>}
+      {max>0&&<text x={Math.max(0,Math.min(W,hx))} y="119" textAnchor={hx<45?"start":hx>W-45?"end":"middle"}>{fmt(max)}, {hd===today?"today":shortDay(hd)}</text>}
+      {(max===0||(n>1&&hx<W-90))&&<text x={n>1?W:W/2} y="119" textAnchor={n>1?"end":"middle"}>Today</text>}
+    </g>
+  </svg>;
+}
+
+const GoalLine = ({g}) => <>
+  <Bar pct={goalPct(g)} color={C.green} label={`${g.name}, ${goalPct(g)}% saved`}/>
+  <div style={{...ROW,flexWrap:"wrap",gap:"0 12px",marginTop:9,fontSize:15}}><span style={{fontWeight:500}}>{fmt(g.current)} saved</span><span style={{color:C.grey}}>{g.current>=g.target?"You’ve got there":`${fmt(g.target-g.current)} to go`}</span></div>
+</>;
+const Step = ({done,title,sub,onClick}) => <button type="button" onClick={onClick} style={{width:"100%",borderTop:`1px solid ${C.line}`,minHeight:70,display:"flex",alignItems:"center",gap:14,textAlign:"left"}}>
+  <Tick on={done}/><span style={{flex:1}}><span style={{display:"block",fontWeight:500}}>{title}</span><span style={{display:"block",fontSize:14,color:C.grey}}>{sub}</span></span><span style={{color:C.green}}><Icon name="right" w={1.8}/></span></button>;
+
+function HomePage({a}) {
+  const v = a.available, over = v<0, hero = fmtBig(v), unpaid = a.dueBills.filter(b=>!b.paid), next = unpaid[0];
+  const steps = [
+    {done:a.pay>0, title:"Salary and payday", sub:a.pay>0?`${fmt(a.pay)} on the ${nth(a.paydayDay)}`:"What comes in, and when", go:()=>a.open("settings")},
+    {done:a.bills.length>0, title:"Your bills", sub:"Rent, phone, subscriptions", go:()=>a.open("bill",{})},
+    {done:a.goals.length>0, title:"A savings goal", sub:"Something you want more than shopping", go:()=>a.open("goal",{})},
+    {done:a.spending.length>0, title:"Your first expense", sub:"Even a coffee counts", go:()=>a.open("add")},
+  ];
+  const setup = !a.hideSetup && steps.some(s=>!s.done);
+  const prev = a.period(addDays(a.now.start,-1)), upTo = addDays(prev.start, daysFrom(a.now.start,a.today));
+  const before = a.itemsIn(prev).filter(isExpense), then = sumAmt(before.filter(x=>x.date<=upTo)), diff = round2(a.nowSpent-then);
+  const goal = a.goals.find(g=>g.current<g.target) || a.goals[0];
+  return <>
+    {!a.saveFailed && a.hasData && (a.backupAge===null||a.backupAge>=7) && <Card style={{borderRadius:24,padding:"14px 16px 14px 20px",...ROW}}>
+      <span><span style={{display:"block",fontWeight:500}}>Time to back up</span><span style={{display:"block",fontSize:14,color:C.grey}}>Last backup: {a.backupText}</span></span><AddBtnless onClick={a.backUp}>Back up</AddBtnless></Card>}
+    <section style={GREEN_CARD}><div style={{...ROW,gap:14}}>
+      <div style={{minWidth:0}}><div style={{color:C.onGreen}}>Available to spend</div>
+        <div style={{...SERIF,fontSize:fit(hero,76,166,hero.length<5?0.54:0.47),lineHeight:1,marginTop:2,whiteSpace:"nowrap"}}>{hero}</div>
+        <div style={{fontWeight:500,marginTop:10}}>{over?"More than you have":a.pay>0?`${a.perDay(v)} a day`:"Add your salary to begin"}</div>
+        <div style={{fontSize:14,color:C.onGreen}}>{plural(a.daysLeft,"day","days")} to payday</div></div>
+      <PeriodDots start={a.now.start} end={a.now.end} today={a.today}/></div></section>
+    {a.bills.length>0 && <button type="button" onClick={()=>a.goTo("spending","bills")} style={{width:"100%",borderTop:`1px solid ${C.line}`,borderBottom:`1px solid ${C.line}`,minHeight:64,...ROW,textAlign:"left"}}>
+      <span style={{minWidth:0,overflowWrap:"anywhere"}}><span style={{display:"block",fontWeight:500}}>{next?`${fmt(sumAmt(unpaid))} set aside for bills`:"All bills are paid"}</span><span style={{display:"block",fontSize:14,color:C.grey}}>{next?(next.due<a.today?`${next.name} was due ${dayLong(next.due)}`:`Next is ${next.name}, ${next.due===a.today?"today":dayLong(next.due)}`):`${fmt(sumAmt(a.bills))} this pay period`}</span></span>
+      <span style={{color:C.green}}><Icon name="right" w={1.8}/></span></button>}
+    {setup && <section><div style={{...ROW,marginBottom:8}}><H2>Set it up</H2><LinkBtn onClick={a.hideSetupNow}>Hide</LinkBtn></div>{steps.map(s=><Step key={s.title} {...s} onClick={s.go}/>)}</section>}
+    {(a.spending.length>0||!setup) && <section><div style={{...ROW,marginBottom:10}}><H2>This period</H2><AddBtn dark label="Add an expense" onClick={()=>a.open("add")}/></div>
+      <Card style={{padding:"18px 20px 16px"}}>
+        <div style={{...ROW,alignItems:"baseline",flexWrap:"wrap",gap:"2px 12px"}}><span><span style={{fontSize:26,fontWeight:500,color:C.plum}}>{fmt(a.nowSpent)}</span>{a.free>0&&<span style={{fontSize:15,color:C.grey}}> of {fmtBig(a.free)}</span>}</span>
+          <span style={{fontSize:15,fontWeight:500,color:over?C.red:diff>0?C.text:C.green}}>{over?`${fmt(-v)} over`:before.length===0?"":diff===0?"Same as last time":`${fmtBig(Math.abs(diff))} ${diff<0?"less":"more"} than last time`}</span></div>
+        <DayChart start={a.now.start} today={a.today} items={a.nowItems.filter(isExpense)}/></Card></section>}
+    {goal && <section><div style={{...ROW,minHeight:44}}><H2 style={{minWidth:0,overflowWrap:"anywhere"}}>{goal.name}</H2><LinkBtn onClick={()=>a.goTo("savings")}>All goals</LinkBtn></div><GoalLine g={goal}/></section>}
+  </>;
+}
+const AddBtnless = p => <Btn {...p} style={{minHeight:48,padding:"0 20px",borderRadius:19,flex:"none"}}/>;
+const Empty = ({title,children,button,onClick}) => <section style={{flex:1,...COL(12),justifyContent:"center",alignItems:"center",textAlign:"center",padding:"0 16px 40px"}}>
+  <H2 size={36}>{title}</H2><p style={{margin:"0 0 10px",fontSize:17,textWrap:"balance"}}>{children}</p><Btn style={{padding:"0 28px"}} onClick={onClick}>{button}</Btn></section>;
+
+function SpendingPage({a}) {
+  if (a.spending.length===0 && a.bills.length===0) return <Empty title="Nothing spent yet" button="Add an expense" onClick={()=>a.open("add")}>Add what you buy as you go. Even a coffee counts.</Empty>;
+  const p = a.period(a.viewDay||a.today), now = p.start===a.now.start, items = a.itemsIn(p), exp = items.filter(isExpense), spent = sumAmt(exp);
+  const cats = {}; exp.forEach(x=>{cats[x.category]=round2((cats[x.category]||0)+x.amount);});
+  const list = Object.entries(cats).sort((x,y)=>y[1]-x[1]), top = Math.max(...list.map(x=>x[1]),0.01);
+  const saved = sumAmt(items.filter(x=>x.type===TRANSFER)), inv = sumAmt(items.filter(x=>x.type===INVEST));
+  const paid = a.bills.filter(b=>isObj(b.paid)&&b.paid[p.key]), older = a.oldest && a.oldest<p.start;
+  const arrow = {height:48,display:"flex",alignItems:"center",justifyContent:"center"};
+  const v = a.available;
+  return <>
+    <section><div style={{background:C.stone,borderRadius:20,padding:2,display:"grid",gridTemplateColumns:"48px 1fr 48px",alignItems:"center",textAlign:"center"}}>
+        {older?<button type="button" aria-label="Previous pay period" onClick={()=>a.setViewDay(addDays(p.start,-1))} style={arrow}><Icon name="left" w={1.8}/></button>:<span/>}
+        <span style={{fontWeight:500}}>{p.label}</span>
+        {!now?<button type="button" aria-label="Next pay period" onClick={()=>a.setViewDay(p.end>=a.now.start?null:p.end)} style={arrow}><Icon name="right" w={1.8}/></button>:<span/>}</div>
+      <div style={{textAlign:"center",marginTop:18}}><Big size={fit(fmt(spent),72,330)} color={C.plum}>{fmt(spent)}</Big>
+        <div style={{color:C.grey}}>{!now?"spent in this pay period":v<0?<>spent, <span style={{color:C.red,fontWeight:500}}>{fmt(-v)} more than you have</span></>:`spent, and ${fmt(v)} still available`}</div></div></section>
+    {list.length>0 && <Card style={{padding:"18px 20px 20px",...COL(14)}}><h2 style={{margin:0,fontSize:17,fontWeight:500}}>Where it went</h2>
+      {list.map(([c,n])=><div key={c}><div style={{...ROW,marginBottom:6}}><span style={{minWidth:0,overflowWrap:"anywhere"}}>{c}</span><span style={{flex:"none"}}><span style={{fontWeight:500}}>{fmt(n)}</span> <span style={{fontSize:14,color:C.grey}}>{Math.round(n/spent*100)}%</span></span></div>
+        <Bar pct={n/top*100} label={`${c}, ${Math.round(n/spent*100)}% of spending`}/></div>)}</Card>}
+    {(saved>0||inv>0||(!now&&paid.length>0)) && <section><H2 style={{marginBottom:10}}>{now?"Paid to yourself":"Also paid"}</H2><div>
+      {!now&&paid.length>0&&<Row title="Bills" sub={plural(paid.length,"bill","bills")+" ticked as paid"} value={fmt(sumAmt(paid))} last={!saved&&!inv}/>}
+      {saved>0&&<Row title="Moved to savings" value={fmt(saved)} last={!inv}/>}{inv>0&&<Row title="Invested" value={fmt(inv)} last/>}</div></section>}
+    {now && <section id="bills" style={{scrollMarginTop:70}}><div style={{...ROW,minHeight:44}}><H2>Bills</H2>{a.bills.length>0&&<LinkBtn onClick={()=>a.open("bills")}><Icon name="sliders" size={18} w={1.8}/>Manage</LinkBtn>}</div>
+      {a.bills.length===0 ? <Btn kind="line" style={{width:"100%"}} onClick={()=>a.open("bill",{})}><Icon name="plus" size={18} w={2}/>Add a bill</Btn> :
+      <div>{a.dueBills.map((b,i)=><button type="button" key={b.id} role="checkbox" aria-checked={!!b.paid} aria-label={`${b.name}, ${fmt(b.amount)}, paid`} onClick={()=>a.toggleBill(b)} style={{width:"100%",boxSizing:"border-box",textAlign:"left",borderTop:`1px solid ${C.line}`,borderBottom:i===a.dueBills.length-1?`1px solid ${C.line}`:0,minHeight:54,padding:"4px 0",display:"flex",alignItems:"center",gap:20}}>
+        <Tick on={!!b.paid}/><span style={{flex:1,minWidth:0,overflowWrap:"anywhere"}}><span style={{fontWeight:500}}>{b.name}</span> <span style={{fontSize:14,color:!b.paid&&b.due<a.today?C.red:C.grey}}>{b.paid?`paid ${relDay(b.paid,a.today)}`:b.due<a.today?`was due ${shortDay(b.due)}`:b.due===a.today?"due today":`due ${shortDay(b.due)}`}</span></span><span style={{fontSize:17}}>{fmt(b.amount)}</span></button>)}</div>}</section>}
+    <section><div style={{...ROW,minHeight:44}}><H2>{now?"Latest":"All spending"}</H2>{items.length>3&&<LinkBtn onClick={()=>a.open("all",{day:p.start})}>See all</LinkBtn>}</div>
+      <TxList a={a} inline items={items.slice(0,3)}/></section>
+  </>;
+}
+
+function BudgetPage({a}) {
+  const left = round2(a.pay-a.budget.reduce((x,b)=>x+bucketEuros(b,a.pay),0)), near=Math.abs(left)<1;
+  const loose = a.cats.filter(c=>!a.budget.some(b=>b.cats.includes(c))), looseSpent = sumAmt(a.nowItems.filter(x=>isExpense(x)&&!a.budget.some(b=>b.cats.includes(x.category))));
+  return <>
+    <section style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:16}}><div><div style={{fontSize:15,color:C.grey}}>Salary</div><Big size={fit(fmt(a.pay),46,165)}>{fmt(a.pay)}</Big></div>
+      <div style={{borderLeft:`1px solid ${C.line}`,paddingLeft:18}}><div style={{fontSize:15,color:C.grey}}>{left<=-1?"Planned too much":"Left to plan"}</div><Big size={fit(fmt(Math.round(Math.abs(left))),46,150)} color={left<=-1?C.red:C.green}>{near?"€0":fmt(Math.round(Math.abs(left)))}</Big></div></section>
+    <section>{a.budget.map(b=>{ const plan=bucketEuros(b,a.pay), used=bucketUsed(b,a.nowItems,a.bills), rest=round2(plan-used), spend=b.kind==="spending", over=spend&&rest<0;
+      return <div key={b.id} style={{borderTop:`1px solid ${C.line}`,padding:"14px 0 16px"}}><div style={{...ROW,alignItems:"baseline"}}><span style={{...SERIF,fontStyle:"italic",fontSize:25,lineHeight:1.1,minWidth:0,overflowWrap:"anywhere"}}>{b.label}</span><span style={{flex:"none"}}><span style={{fontSize:18,fontWeight:500}}>{fmt(Math.round(plan))}</span> <span style={{fontSize:14,color:C.grey}}>{Math.round(bucketPct(b,a.pay))}%</span></span></div>
+        <div style={{margin:"9px 0 7px"}}><Bar pct={plan>0?used/plan*100:used>0?100:0} color={over?C.red:spend?C.plum:C.green} label={`${b.label}, ${fmt(used)} of ${fmt(plan)} used`}/></div>
+        <div style={{...ROW,fontSize:14}}><span style={{color:C.grey}}>{spend?(b.cats.length?`${fmt(used)} used`:"No categories yet"):used>0?`${fmt(used)} ${b.kind==="savings"?"moved":"invested"}`:b.kind==="savings"?"Fills when you move money":"Fills when you invest"}</span>
+          <span style={{fontWeight:500,flex:"none",color:over?C.red:C.text}}>{over?`${fmt(-rest)} over`:spend?`${fmt(rest)} left`:rest>0?`${fmt(rest)} to move`:plan>0?"Done":""}</span></div></div>; })}
+      {looseSpent>0 && <div style={{borderTop:`1px solid ${C.line}`,padding:"14px 0 0"}}><Note>{fmt(looseSpent)} went to categories without a bucket ({loose.join(", ")||"removed ones"}). Tap Edit, then a bucket’s name, to give them one.</Note></div>}</section>
+  </>;
+}
+
+function SavingsPage({a}) {
+  if (a.goals.length===0) return <Empty title="No goals yet" button="Add a goal" onClick={()=>a.open("goal",{})}>A trip, a safety net, something you’ve wanted for years.</Empty>;
+  const total = sumAmt(a.goals.map(g=>({amount:g.current}))), g = a.goals.find(x=>x.current<x.target), extra = SAVE_RATE*a.daysLeft;
+  const tip = g && a.available/a.daysLeft>=SAVE_RATE, need = g?round2(g.target-g.current):0;
+  return <>
+    <section style={{textAlign:"center",paddingTop:4}}><Big size={fit(fmt(total),72,330)} color={C.green}>{fmt(total)}</Big><div style={{color:C.grey}}>saved so far</div></section>
+    {a.goals.map(x=><button type="button" key={x.id} onClick={()=>a.open("goal",{id:x.id})} style={{width:"100%",boxSizing:"border-box",textAlign:"left",background:C.stone,borderRadius:26,padding:20}}>
+      <div style={{...ROW,alignItems:"baseline",marginBottom:text(x.why)?4:14}}><span style={{...SERIF,fontStyle:"italic",fontSize:28,lineHeight:1.1,minWidth:0,overflowWrap:"anywhere"}}>{x.name}</span><span style={{...SERIF,fontSize:32,lineHeight:1,color:C.green,flex:"none"}}>{goalPct(x)}%</span></div>
+      {text(x.why)&&<div style={{marginBottom:14,overflowWrap:"anywhere"}}>{x.why}</div>}<GoalLine g={x}/></button>)}
+    {tip && <section style={{...GREEN_CARD,padding:"20px 22px"}}><H2>€{SAVE_RATE} less a day would get you {extra>=need?"all the way there":`to ${goalPct({target:g.target,current:g.current+extra})}%`} by payday.</H2><div style={{fontSize:15,color:C.onGreen,marginTop:6}}>That’s {fmt(Math.min(extra,need))} towards {g.name}.</div></section>}
+  </>;
+}
+
+function WishlistPage({a}) {
+  if (a.wishlist.length===0) return <Empty title="No wishes yet" button="Add a wish" onClick={()=>a.open("wish")}>Put it here instead of in the basket. In a month you’ll know if you still want it.</Empty>;
+  return <>
+    <p style={{margin:0,fontSize:17}}>{a.rate>0?<>An hour of your work is worth <span style={{fontWeight:500}}>€{a.rate.toFixed(2)}</span>.</>:"Add your salary in Settings to see prices in hours of work."}</p>
+    {a.wishlist.map(w=>{ const r=wishRating(w,a.today); return <Card key={w.id}>
+      <div style={{...ROW,alignItems:"flex-start"}}><div style={{minWidth:0,overflowWrap:"anywhere"}}><div style={{fontSize:14,color:C.grey}}>{w.category}</div><H2 size={30}>{w.name}</H2></div>
+        <button type="button" aria-label={`Remove ${w.name}`} onClick={()=>a.open("ask",{title:`Remove ${w.name}?`,text:"Got it as a gift, or don’t want it any more? It won’t count as spending.",yes:"Remove from wishlist",red:false,onYes:()=>{a.removeWish(w);a.close(1);a.say("Removed");}})} style={{width:44,height:44,margin:"-8px -10px 0 0",flex:"none",display:"flex",alignItems:"center",justifyContent:"center",color:C.grey}}><Icon name="trash"/></button></div>
+      <div style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",margin:"12px 0 16px"}}><div><div style={{fontSize:fit(fmt(w.price),26,145,0.62,0.5),fontWeight:500,lineHeight:1.15}}>{fmt(w.price)}</div><div style={{fontSize:14,color:C.grey}}>price</div></div>
+        {a.rate>0&&<div style={{borderLeft:`1px solid ${C.stoneLine}`,paddingLeft:18}}><div style={{fontSize:fit(a.hours(w.price),26,135,0.56,0.5),fontWeight:500,lineHeight:1.15,color:C.plum,whiteSpace:"nowrap"}}>{a.hours(w.price)}</div><div style={{fontSize:14,color:C.grey}}>of your work</div></div>}</div>
+      <div style={{...ROW,marginBottom:7}}><span style={{fontWeight:500,flex:"none",color:r.ok?C.green:C.text}}>{r.ok?"OK to buy":"Smart to wait"}</span><span style={{fontSize:14,color:C.grey,textAlign:"right"}}>{r.days>=WAIT_DAYS?plural(r.days,"day","days"):`${r.days} of ${WAIT_DAYS} days`}, {r.quiz===null?"no quiz yet":`quiz ${r.quiz}/10`}</span></div>
+      <Bar pct={r.days/WAIT_DAYS*100} color={r.ok?C.green:C.plum} label={`Waited ${r.days} of ${WAIT_DAYS} days`}/>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10,marginTop:18}}><Btn kind="line" style={{minHeight:48,borderRadius:19,padding:"4px 8px"}} onClick={()=>a.open("quiz",{id:w.id})}>{r.quiz===null?"Take the quiz":"Retake the quiz"}</Btn><Btn style={{minHeight:48,borderRadius:19,padding:"4px 8px"}} onClick={()=>a.buyWish(w,0)}>I bought it</Btn></div>
+    </Card>; })}
+  </>;
+}
+
+// ─── App ──────────────────────────────────────────────────────────────────────
+const CSS = `
+@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;1,500&family=Figtree:wght@400;500;600&display=swap');
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:${C.ivory}}
+.mf,.mf *{-webkit-tap-highlight-color:transparent}
+.mf{overflow-wrap:break-word}
+.mf button{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0;cursor:pointer;touch-action:manipulation}
+.mf button:active{opacity:.75}
+.mf button:disabled{cursor:default}
+.mf ::placeholder{color:${C.grey};opacity:1}
+.mf :focus-visible{outline:2px solid ${C.gold};outline-offset:2px}
+.mf main :focus-visible,.mf [role=dialog] :focus-visible{outline-color:${C.green}}`;
+const SHELL = {fontFamily:SANS,fontSize:16,lineHeight:1.4,fontVariantNumeric:"tabular-nums",color:C.text,background:C.ivory,minHeight:"100dvh"};
+const Header = ({title,children}) => <header style={{background:C.green,color:C.ivory}}><div style={{maxWidth:480,margin:"0 auto",boxSizing:"border-box",padding:"calc(44px + env(safe-area-inset-top)) 24px 60px 28px",...ROW,minHeight:"calc(152px + env(safe-area-inset-top))"}}>
+  <h1 style={{margin:0,...SERIF,fontStyle:"italic",fontSize:48,lineHeight:1}}>{title}</h1>{children}</div></header>;
+const Main = ({children,style}) => <div style={{background:C.ivory,borderRadius:"30px 30px 0 0",marginTop:-30,position:"relative"}}><main style={{maxWidth:480,margin:"0 auto",boxSizing:"border-box",padding:"20px 20px 0",...COL(24),...style}}>{children}</main></div>;
+const TABS = [["spending","Spending"],["budget","Budget"],["home","Home"],["savings","Savings"],["wishlist","Wishlist"]];
+const PAGES = {home:HomePage,spending:SpendingPage,budget:BudgetPage,savings:SavingsPage,wishlist:WishlistPage};
+
+function App() {
+  const [ready,  setReady]  = useState(false);
+  const [pay,       setPay]       = useState(0);
+  const [workHours, setWorkHours] = useState(160);
+  const [paydayDay, setPaydayDay] = useState(6);
+  const [cats,      setCats]      = useState(DEFAULT_CATS);
   const [goals,     setGoals]     = useState([]);
   const [wishlist,  setWishlist]  = useState([]);
   const [spending,  setSpending]  = useState([]);
-  const [recurring, setRecurring] = useState([]);
+  const [bills,     setBills]     = useState([]);
   const [budget,    setBudget]    = useState(DEFAULT_BUDGET);
 
-  const [sheet,          setSheet]          = useState(null);
-  const [settingsPage,   setSettingsPage]   = useState("general");
-  const [expandedBucket, setExpandedBucket] = useState(null);
-  const [quizItem,       setQuizItem]       = useState(null);
-  const [quizAns,        setQuizAns]        = useState({});
-  const [editGoal,       setEditGoal]       = useState(null);
-  const [editSpend,      setEditSpend]      = useState(null);
-  const [editRecurr,     setEditRecurr]     = useState(null);
-  const [periodIdx,      setPeriodIdx]      = useState(0);
-  const [confirmClear,   setConfirmClear]   = useState(false);
-  const [newCatName,     setNewCatName]     = useState("");
-  const [newCatBucket,   setNewCatBucket]   = useState(""); // NEW (v5): bucket chosen while creating a category
-  const [hideChecklist,  setHideChecklist]  = useState(false); // NEW (v5): setup checklist dismissed
-  const [purchaseWishId, setPurchaseWishId] = useState(null); // wishlist item being logged as purchased
-  const [toast,          setToast]          = useState({visible:false,message:""});
-  const [saveFailed,     setSaveFailed]     = useState([]);    // v6: items that could not be saved
-  const [loadProblem,    setLoadProblem]    = useState(null);  // v6: {bad:[…]} or {blocked:true}
-  const [lastBackup,     setLastBackup]     = useState(()=>{ const d=storageRead(K_BACKUP_AT); return isDate(d)?d:null; });
-  const [restoreAsk,     setRestoreAsk]     = useState(null);  // v6: checked backup waiting for a yes
-  const [restoreError,   setRestoreError]   = useState("");
-  const [canUndo,        setCanUndo]        = useState(()=>storageRead(K_UNDO)!=null);
-  const [,               setNow]            = useState(0);
-  const fileRef  = useRef(null);
-  const toastRef = useRef(null);
+  const [tab,     setTab]     = useState("home");
+  const [wins,    setWins]    = useState([]);    // open windows, the last one on top
+  const [viewDay, setViewDay] = useState(null);  // a day in the past pay period being looked at
+  const [hideSetup,    setHideSetup]    = useState(false);
+  const [toast,        setToast]        = useState("");
+  const [failed,       setFailed]       = useState([]);   // items that could not be saved
+  const [problem,      setProblem]      = useState(null); // {bad:[…]} or {blocked:true}
+  const [lastBackup,   setLastBackup]   = useState(()=>{ const d=storageRead(K_BACKUP_AT); return isDate(d)?d:null; });
+  const [restoreError, setRestoreError] = useState("");
+  const [canUndo,      setCanUndo]      = useState(()=>storageRead(K_UNDO)!=null);
+  const [today,        setToday]        = useState(todayLocalISO);
+  const fileRef = useRef(null), toastRef = useRef(null), stored = useRef({}), scrollRef = useRef(null);
 
-  // FIX #1: local-timezone "today" — toISOString() gave yesterday's date
-  // between midnight and 03:00 in Tallinn
-  const today = todayLocalISO();
-  const freshSpend = useCallback(() => ({name:"",category:spendCats.includes("Groceries")?"Groceries":spendCats[0]||"Other",amount:"",date:todayLocalISO(),type:"Expense",goalId:""}), [today,spendCats]);
-  const [draftSpend,  setDraftSpend]  = useState(freshSpend());
-  const [draftWish,   setDraftWish]   = useState({name:"",price:"",category:"Clothing",daysWanted:""});
-  const [draftGoal,   setDraftGoal]   = useState({name:"",target:"",current:""});
-  const [draftRecurr, setDraftRecurr] = useState({name:"",category:"Groceries",amount:"",dayOfMonth:1});
+  const say = msg => { setToast(msg); clearTimeout(toastRef.current); toastRef.current=setTimeout(()=>setToast(""),2600); };
+  const open  = (name,props={}) => { setRestoreError(""); setWins(x=>[...x,{name,key:newId(),...props}]); };
+  const close = (n=1) => setWins(x=>x.slice(0,Math.max(0,x.length-n)));
 
-  function showToast(msg) {
-    setToast({visible:true,message:msg});
-    clearTimeout(toastRef.current);
-    toastRef.current = setTimeout(()=>setToast(t=>({...t,visible:false})),2600);
-  }
-
-  // ── Persistence ──
-  function applyData(d) {
-    if (d.pay       != null) setMonthlyPay(d.pay);
-    if (d.hours     != null) setMonthlyHours(d.hours);
-    if (d.paydayday != null) setPaydayDay(d.paydayday);
-    if (d.spendcats != null) setSpendCats(d.spendcats);
+  // ── Loading and saving ──
+  function applyData(raw, asOf=todayLocalISO()) {
+    const d = upgrade(raw, asOf);
+    if (d.pay       != null) setPay(Math.max(0,d.pay));
+    if (d.hours     != null) setWorkHours(Math.max(0,d.hours));
+    if (d.paydayday != null) setPaydayDay(Math.round(d.paydayday));
+    if (d.spendcats != null) setCats(d.spendcats);
     if (d.goals     != null) setGoals(d.goals);
     if (d.wishlist  != null) setWishlist(d.wishlist);
-    if (d.spending  != null) setSpending(migrateSpending(d.spending));
-    if (d.recurring != null) setRecurring(d.recurring);
-    if (d.budget    != null) setBudget(migrateBudget(d.budget));
+    if (d.spending  != null) setSpending(d.spending);
+    if (d.recurring != null) setBills(d.recurring);
+    if (d.budget    != null) setBudget(d.budget);
   }
   useEffect(()=>{
     const {data, bad, blocked} = readAll();
     // Unreadable data: stop here. Nothing is saved until you decide.
-    if (blocked || bad.length) { setLoadProblem({bad, blocked}); return; }
+    if (blocked || bad.length) { setProblem({bad,blocked}); return; }
+    stored.current = readRaw();
     applyData(data);
-    if (storageRead(K_CHECKLIST)) setHideChecklist(true);
+    if (storageRead(K_CHECKLIST)) setHideSetup(true);
     setReady(true);
     // Ask the browser not to clear this data when space runs low
     try { navigator.storage?.persist?.().catch(()=>{}); } catch {}
   },[]);
 
-  // A home screen app can stay open for days. Refresh dates when it comes back.
-  useEffect(()=>{
-    const wake = () => { if (!document.hidden) setNow(n=>n+1); };
-    document.addEventListener("visibilitychange", wake);
-    return () => document.removeEventListener("visibilitychange", wake);
-  },[]);
-
   function persist(name, value) {
     if (!ready) return;
+    const json = JSON.stringify(value);
+    if (stored.current[name]===json) return;
     const ok = storageSet(KEYS[name], value);
-    setSaveFailed(f => ok ? (f.includes(name)?f.filter(x=>x!==name):f) : (f.includes(name)?f:[...f,name]));
-    if (!ok) setToast({visible:false,message:""}); // never leave "Saved ✓" up after a failure
+    if (ok) stored.current[name] = json;
+    setFailed(f => ok ? (f.includes(name)?f.filter(x=>x!==name):f) : (f.includes(name)?f:[...f,name]));
+    if (!ok) setToast(""); // never leave "saved" up after a failure
   }
-  useEffect(()=>persist("pay",       monthlyPay),   [monthlyPay,  ready]);
-  useEffect(()=>persist("hours",     monthlyHours), [monthlyHours,ready]);
-  useEffect(()=>persist("paydayday", paydayDay),    [paydayDay,   ready]);
-  useEffect(()=>persist("spendcats", spendCats),    [spendCats,   ready]);
-  useEffect(()=>persist("goals",     goals),        [goals,       ready]);
-  useEffect(()=>persist("wishlist",  wishlist),     [wishlist,    ready]);
-  useEffect(()=>persist("spending",  spending),     [spending,    ready]);
-  useEffect(()=>persist("recurring", recurring),    [recurring,   ready]);
-  useEffect(()=>persist("budget",    budget),       [budget,      ready]);
+  // Before the screen is drawn, so "Saved" can never show for something that failed
+  useLayoutEffect(()=>persist("pay",       pay),       [pay,      ready]);
+  useLayoutEffect(()=>persist("hours",     workHours), [workHours,ready]);
+  useLayoutEffect(()=>persist("paydayday", paydayDay), [paydayDay,ready]);
+  useLayoutEffect(()=>persist("spendcats", cats),      [cats,     ready]);
+  useLayoutEffect(()=>persist("goals",     goals),     [goals,    ready]);
+  useLayoutEffect(()=>persist("wishlist",  wishlist),  [wishlist, ready]);
+  useLayoutEffect(()=>persist("spending",  spending),  [spending, ready]);
+  useLayoutEffect(()=>persist("recurring", bills),     [bills,    ready]);
+  useLayoutEffect(()=>persist("budget",    budget),    [budget,   ready]);
 
-  // ── Backup & restore ──
-  const allData = () => ({pay:monthlyPay,hours:monthlyHours,paydayday:paydayDay,spendcats:spendCats,
-                          goals,wishlist,spending,recurring,budget});
+  // The app can stay open for days, or be open twice. Keep the date right, and
+  // pick up what another open copy saved instead of writing over it.
+  const saveFailed = failed.length>0;
+  useEffect(()=>{
+    const sync = () => {
+      if (document.hidden) return;
+      setToday(todayLocalISO());
+      if (!ready || saveFailed) return;
+      const raw = readRaw();
+      if (!Object.keys(raw).some(k=>raw[k]!==stored.current[k])) return;
+      const {data, bad, blocked} = readAll();
+      if (blocked || bad.length) return;
+      stored.current = raw; applyData(data);
+    };
+    const clock = setInterval(()=>setToday(todayLocalISO()),30000);
+    document.addEventListener("visibilitychange",sync); window.addEventListener("focus",sync); window.addEventListener("storage",sync);
+    return () => { clearInterval(clock); document.removeEventListener("visibilitychange",sync); window.removeEventListener("focus",sync); window.removeEventListener("storage",sync); };
+  },[ready,saveFailed]);
+
+  // Lock the page behind an open window; Escape closes the top one
+  useEffect(()=>{
+    document.body.style.overflow = wins.length ? "hidden" : "";
+    const key = e => { if (e.key==="Escape") close(1); };
+    if (wins.length) window.addEventListener("keydown",key);
+    return () => window.removeEventListener("keydown",key);
+  },[wins.length]);
+  useEffect(()=>{
+    const id = scrollRef.current; scrollRef.current = null;
+    const el = id && document.getElementById(id);
+    if (el) el.scrollIntoView(); else window.scrollTo(0,0);
+  },[tab]);
+
+  // ── Backup and restore ──
+  const allData = () => ({pay,hours:workHours,paydayday:paydayDay,spendcats:cats,goals,wishlist,spending,recurring:bills,budget});
   async function backUp() {
     const file = {app:"me-first",format:1,date:todayLocalISO(),data:allData()};
     const result = await sendFile(`me-first-backup-${file.date}.json`, JSON.stringify(file,null,2));
-    if (result==="saved") {
-      storageSet(K_BACKUP_AT, file.date); setLastBackup(file.date);
-      showToast("Backup created ✓");
-    } else showToast(result==="cancelled" ? "Backup cancelled" : "Backup failed — nothing was saved");
+    if (result==="saved") { storageSet(K_BACKUP_AT,file.date); setLastBackup(file.date); say("Backup created"); }
+    else say(result==="cancelled" ? "Backup cancelled" : "Backup failed, nothing was saved");
   }
   async function pickBackup(e) {
     const f = e.target.files && e.target.files[0];
-    e.target.value = "";
+    e.target.value = ""; setRestoreError("");
     if (!f) return;
-    setRestoreAsk(null); setRestoreError("");
-    let text; try { text = await f.text(); } catch { setRestoreError("This file couldn't be opened."); return; }
-    const {backup, error} = parseBackup(text);
-    if (error) setRestoreError(error); else setRestoreAsk(backup);
+    let t; try { t = await f.text(); } catch { setRestoreError("This file couldn’t be opened."); return; }
+    const {backup, error} = parseBackup(t);
+    if (error) { setRestoreError(error); return; }
+    const d = backup.data;
+    open("ask",{title:"Restore this backup?",yes:"Restore",no:"Cancel",red:false,onYes:()=>doRestore(backup),
+      text:`From ${isDate(backup.date)?localDate(backup.date).toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric"}):"an unknown date"}: ${plural(d.spending.length,"entry","entries")} in spending and savings, ${plural(d.goals.length,"goal","goals")}, ${plural(d.wishlist.length,"wish","wishes")} and ${plural(d.recurring.length,"bill","bills")}. It replaces everything in the app now.${problem?"":" You can undo it afterwards in Settings."}`});
   }
-  function doRestore() {
+  function doRestore(backup) {
     // Keep what is here now, so a restore can be undone
-    const before = loadProblem ? null : {app:"me-first",format:1,date:todayLocalISO(),data:allData()};
-    const kept = loadProblem ? storageSet(K_DAMAGED, readRaw()) : storageSet(K_UNDO, before);
-    if (!kept) { setRestoreError("There isn't room to keep a copy of your current data, so nothing was changed."); return; }
-    applyData(restoreAsk.data);
+    const before = problem ? null : {app:"me-first",format:1,date:todayLocalISO(),data:allData()};
+    const kept = problem ? storageSet(K_DAMAGED,readRaw()) : storageSet(K_UNDO,before);
+    if (!kept) { close(1); setRestoreError("There isn’t room to keep a copy of your current data, so nothing was changed."); return; }
+    applyData(backup.data, isDate(backup.date)?backup.date:undefined);
     if (before) setCanUndo(true);
-    setRestoreAsk(null); setLoadProblem(null); setReady(true); setPeriodIdx(0); setSheet(null);
-    showToast("Backup restored ✓");
+    setProblem(null); setReady(true); setViewDay(null); setWins([]); say("Backup restored");
   }
   function undoRestore() {
     const {backup} = parseBackup(JSON.stringify(storageRead(K_UNDO)));
-    if (!backup) { showToast("Couldn't undo — your data is unchanged"); return; }
-    applyData(backup.data); storageDelete(K_UNDO); setCanUndo(false); setPeriodIdx(0); setSheet(null);
-    showToast("Restore undone ✓");
+    if (!backup) { close(1); say("Couldn’t undo, your data is unchanged"); return; }
+    applyData(backup.data, backup.date); storageDelete(K_UNDO); setCanUndo(false); setViewDay(null); setWins([]); say("Restore undone");
   }
   function continueWithReadable() {
-    if (!storageSet(K_DAMAGED, readRaw())) { setRestoreError("Couldn't keep a copy of the damaged data, so nothing was changed. Save it as a file first."); return; }
-    applyData(readAll().data); setLoadProblem(null); setReady(true);
+    if (!storageSet(K_DAMAGED,readRaw())) { setRestoreError("Couldn’t keep a copy of the damaged data, so nothing was changed. Save it as a file first."); return; }
+    applyData(readAll().data); setProblem(null); setReady(true);
+  }
+  function eraseAll() {
+    [...Object.values(KEYS),K_CHECKLIST,K_BACKUP_AT,K_UNDO,K_DAMAGED].forEach(storageDelete); stored.current = {};
+    setPay(0); setWorkHours(160); setPaydayDay(6); setCats(DEFAULT_CATS); setBudget(DEFAULT_BUDGET);
+    setGoals([]); setWishlist([]); setSpending([]); setBills([]);
+    setHideSetup(false); setLastBackup(null); setCanUndo(false); setViewDay(null); setWins([]); setTab("home"); say("Everything is deleted");
   }
 
-  // ── Computed ──
-  const hasData = spending.length+goals.length+wishlist.length+recurring.length > 0;
-  const payday      = localDate(nextPayday);
-  const todayMidnight = new Date(); todayMidnight.setHours(0,0,0,0);
-  // FIX #13 (minor): round, not ceil — ceil was off by one across DST changes
-  const daysLeft    = Math.max(Math.round((payday - todayMidnight) / 86400000), 0);
+  const files = <input ref={fileRef} type="file" accept=".json,application/json" onChange={pickBackup} style={{display:"none"}} aria-label="Backup file"/>;
 
-  // FIX #2: periods anchored payday→payday, half-open
-  const periods     = getPayPeriods(spending, paydayDay);
-  // Home / reality check / budget ALWAYS use the current period —
-  // browsing an old period on the Spending tab no longer changes them
-  const nowPeriod   = periods[0] || {items:spending, label:"current period"};
-  const curPeriod   = periods[periodIdx] || nowPeriod;
+  // ── Numbers ──
+  const period  = iso => periodOf(iso,paydayDay);
+  const now     = period(today);
+  const itemsIn = p => spending.filter(x=>isDate(x.date)&&x.date>=p.start&&x.date<p.end).sort((x,y)=>x.date<y.date?1:x.date>y.date?-1:(Number(y.id)||0)-(Number(x.id)||0));
+  const nowItems = itemsIn(now);
+  const daysLeft = Math.max(1,daysFrom(today,now.end));
+  const free      = round2(pay-sumAmt(bills));             // salary after bills
+  const available = round2(free-sumAmt(nowItems));         // minus spending, savings and investments
+  const rate = workHours>0 ? pay/workHours : 0;
+  const backupAge = lastBackup ? Math.max(0,daysFrom(lastBackup,today)) : null;
 
-  const daysSinceBackup = lastBackup ? Math.max(0,Math.round((todayMidnight - localDate(lastBackup))/86400000)) : null;
-  const backupText = daysSinceBackup===null ? "never" : daysSinceBackup===0 ? "today" : daysSinceBackup===1 ? "yesterday" : `${daysSinceBackup} days ago`;
+  // Money moved to or from goals follows the entries that did it
+  const moveGoals = changes => setGoals(gs=>gs.map(g=>{ const d=changes.filter(c=>c[0]!=null&&c[0]!==""&&String(c[0])===String(g.id)).reduce((s,c)=>s+c[1],0); return d ? {...g,current:Math.max(0,round2(g.current+d))} : g; }));
 
-  const sumExpenses = items => sumAmt(items.filter(s=>s.type==="Expense"||!s.type));
-  const sumOutflow  = items => sumAmt(items); // expenses + transfers + investments
+  const a = {
+    pay,setPay,workHours,setWorkHours,paydayDay,setPaydayDay,cats,goals,wishlist,spending,bills,budget,setBudget,
+    today,period,now,itemsIn,nowItems,nowSpent:sumAmt(nowItems.filter(isExpense)),daysLeft,free,available,rate,saveFailed,
+    perDay:n=>fmt(Math.trunc(n/daysLeft)), hours:n=>{ const h=Math.round(n/rate*10)/10; return h===1?"1 hour":`${h<0.1?"under 0.1":h.toLocaleString("en")} hours`; },
+    hasData:spending.length+goals.length+wishlist.length+bills.length>0, oldest:spending.reduce((m,x)=>isDate(x.date)&&(!m||x.date<m)?x.date:m,null),
+    dueBills:bills.map(b=>({...b,due:billDue(b,now,paydayDay),paid:isObj(b.paid)&&b.paid[now.key]||null})).sort((x,y)=>!!x.paid-!!y.paid||(x.due<y.due?-1:x.due>y.due?1:0)),
+    lastBackup,backupAge,backupText:backupAge===null?"never":backupAge===0?"today":backupAge===1?"yesterday":dayLong(lastBackup),
+    hideSetup,hideSetupNow:()=>{setHideSetup(true);storageSet(K_CHECKLIST,true);},
+    viewDay,setViewDay,open,close,say,backUp,restoreError,canUndo,undoRestore,eraseAll,pickFile:()=>{setRestoreError("");fileRef.current.click();},
+    goTo:(t,id)=>{ scrollRef.current=id||null; setViewDay(null); setTab(t); },
 
-  const recurringTotal = sumAmt(recurring);
-  const freeToSpend = round2(monthlyPay - recurringTotal);
+    addTx:(x,wish)=>{ const name=x.name.trim()||x.category; setSpending(s=>[...s,{id:newId(),...x,name}]); if (!isExpense(x)) moveGoals([[x.goalId,x.amount]]); if (wish) setWishlist(w=>w.filter(y=>y.id!==wish.id)); },
+    editTx:(old,x)=>{ setSpending(s=>s.map(y=>y.id===old.id?{...y,...x}:y)); if (!isExpense(old)) moveGoals([[old.goalId,-old.amount],[x.goalId,x.amount]]); },
+    deleteTx:x=>{ setSpending(s=>s.filter(y=>y.id!==x.id)); if (!isExpense(x)) moveGoals([[x.goalId,-x.amount]]); },
+    saveBill:(old,x)=>setBills(b=>old?b.map(y=>y.id===old.id?{...y,...x}:y):[...b,{id:newId(),...x}]),
+    deleteBill:x=>setBills(b=>b.filter(y=>y.id!==x.id)),
+    toggleBill:x=>setBills(b=>b.map(y=>{ if (y.id!==x.id) return y; const paid={...(isObj(y.paid)?y.paid:{})}; if (paid[now.key]) delete paid[now.key]; else paid[now.key]=today; return {...y,paid}; })),
+    saveGoal:(old,x)=>setGoals(g=>old?g.map(y=>y.id===old.id?{...y,...x}:y):[...g,{id:newId(),...x}]),
+    deleteGoal:x=>setGoals(g=>g.filter(y=>y.id!==x.id)),
+    addWish:x=>setWishlist(w=>[...w,{id:newId(),...x,quizScore:null,savedAnswers:{}}]),
+    removeWish:x=>setWishlist(w=>w.filter(y=>y.id!==x.id)),
+    answerQuiz:(x,ans)=>setWishlist(w=>w.map(y=>y.id===x.id?{...y,savedAnswers:ans,quizScore:quizScore({savedAnswers:ans})}:y)),
+    buyWish:(x,n)=>{ if (n) close(n); open("add",{wish:x,start:{amount:toText(x.price),name:x.name,cat:cats.includes(x.category)?x.category:cats.includes("Other")?"Other":cats[0]||"Other"}}); },
+    addCat:(n,b)=>{ setCats(c=>[...c,n]); if (b) setBudget(bs=>bs.map(x=>String(x.id)===b?{...x,cats:[...x.cats,n]}:x)); },
+    removeCat:n=>{ setCats(c=>c.filter(x=>x!==n)); setBudget(bs=>bs.map(x=>({...x,cats:x.cats.filter(c=>c!==n)}))); },
+  };
 
-  // FIX #8: transfers & investments now reduce "left to spend" — money moved
-  // to savings is money you no longer have available. Pay yourself first.
-  const nowOutflow  = sumOutflow(nowPeriod.items);
-  const nowSaved    = sumAmt(nowPeriod.items.filter(s=>s.type==="Transfer to Savings"||s.type==="Investment"));
-  const remaining   = round2(freeToSpend - nowOutflow);
+  const windows = wins.map((w,i)=>{ const W=WINDOWS[w.name]; return <W key={w.key} a={a} w={w} top={i===wins.length-1} onClose={()=>close(1)}/>; });
+  const toastBox = <div role="status" style={{position:"fixed",left:0,right:0,bottom:"calc(96px + env(safe-area-inset-bottom))",zIndex:30,display:"flex",justifyContent:"center",padding:"0 20px",pointerEvents:"none"}}>{toast&&<span style={{background:C.text,color:C.ivory,borderRadius:16,padding:"12px 18px",fontSize:15,textAlign:"center"}}>{toast}</span>}</div>;
+  // White clock and battery stay readable when the page scrolls under them
+  const strip = <div style={{position:"fixed",top:0,left:0,right:0,height:"env(safe-area-inset-top)",background:C.green,zIndex:5}}/>;
 
-  // Spending tab (browsable periods)
-  const periodExpenseItems = curPeriod.items.filter(s=>s.type==="Expense"||!s.type);
-  const periodSpend   = sumExpenses(curPeriod.items);
-  const periodOutflow = sumOutflow(curPeriod.items);
-  const periodSaved   = round2(periodOutflow - periodSpend);
-  const spentByCat    = periodExpenseItems.reduce((acc,s)=>{acc[s.category]=(acc[s.category]||0)+s.amount;return acc;},{});
-  const maxCat        = Math.max(...Object.values(spentByCat),1);
+  // Something stored can't be read: stop, explain, overwrite nothing
+  if (problem) return <div className="mf" style={SHELL}><style>{CSS}</style>{files}{strip}<Header title="me, first."/><Main style={{paddingTop:28,gap:16,paddingBottom:40}}>
+    <H2 size={32}>{problem.blocked?"This browser is blocking storage":"Some of your data can’t be read"}</H2>
+    <p style={{margin:0,fontSize:17}}>{problem.blocked?"The app can’t save anything here. Turn off private browsing, or open the app from your home screen icon.":<>Nothing has been deleted or changed. {lastBackup?`Your last backup, from ${dayLong(lastBackup)}, is the safest way back.`:"If you have a backup, that’s the safest way back."}</>}</p>
+    {!problem.blocked&&<><Problem>{restoreError}</Problem><Stack><Btn onClick={a.pickFile}>Restore from a backup</Btn><Btn kind="line" onClick={()=>sendFile(`me-first-damaged-${todayLocalISO()}.json`,JSON.stringify(readRaw(),null,2))}>Save the damaged data as a file</Btn><Btn kind="text" onClick={continueWithReadable}>Carry on without the damaged part</Btn></Stack></>}
+  </Main>{windows}{toastBox}</div>;
+  if (!ready) return <div className="mf" style={SHELL}><style>{CSS}</style></div>;
 
-  // Home tab (always current period)
-  const nowExpenseItems = nowPeriod.items.filter(s=>s.type==="Expense"||!s.type);
-  const nowSpend        = sumExpenses(nowPeriod.items);
-  const nowSpentByCat   = nowExpenseItems.reduce((acc,s)=>{acc[s.category]=(acc[s.category]||0)+s.amount;return acc;},{});
-  const nowMaxCat       = Math.max(...Object.values(nowSpentByCat),1);
-
-  // ── Goal helpers (FIX #3) ──
-  function applyGoalDelta(goalId, delta) {
-    if (!goalId) return;
-    setGoals(g=>g.map(x=>x.id===parseInt(goalId)?{...x,current:Math.max(0, round2(x.current+delta))}:x));
-  }
-
-  // FIX #3: single delete path that REVERSES goal contributions —
-  // deleting a €200 transfer now removes €200 from the goal too
-  function deleteSpendById(id) {
-    const tx = spending.find(x=>x.id===id);
-    if (tx && (tx.type==="Transfer to Savings"||tx.type==="Investment") && tx.goalId) {
-      applyGoalDelta(tx.goalId, -tx.amount);
-    }
-    setSpending(s=>s.filter(x=>x.id!==id));
-  }
-
-  // ── Financial Actions ──
-  function addSpend() {
-    const amt = round2(draftSpend.amount);
-    if (!amt || amt <= 0) { showToast("Enter an amount above zero"); return; }
-    if (!isDate(draftSpend.date)) { showToast("Choose a date"); return; } // v6: no date = hidden everywhere
-    // FIX (v3): transfers/investments carry their own label — never the
-    // leftover Expense default ("Groceries")
-    const category = draftSpend.type==="Transfer to Savings" ? "Savings"
-                   : draftSpend.type==="Investment" ? "Investments"
-                   : draftSpend.category;
-    const name = draftSpend.name.trim() || category;
-    const entry = {id:Date.now(),...draftSpend,name,category,amount:amt};
-    setSpending(s=>[...s,entry]);
-    if ((entry.type==="Transfer to Savings"||entry.type==="Investment") && entry.goalId) {
-      applyGoalDelta(entry.goalId, entry.amount);
-    }
-    setDraftSpend(freshSpend());
-    // NEW (v3): if this came from the wishlist "I bought it" button,
-    // remove the item from the wishlist
-    if (purchaseWishId != null) {
-      setWishlist(w=>w.filter(x=>x.id!==purchaseWishId));
-      setPurchaseWishId(null);
-      setSheet(null); showToast("Purchased ✓ — off the wishlist");
-    } else {
-      setSheet(null);
-      const later = nowPeriod.end && localDate(entry.date) >= nowPeriod.end;
-      showToast(later ? `Saved ✓ Counts from ${nowPeriod.end.toLocaleDateString("en-GB",{day:"numeric",month:"short"})}` : "Saved ✓");
-    }
-  }
-  // v6: always start with today's date — an app left open since Monday used to
-  // date Wednesday's coffee as Monday
-  function openAddSpend() { setDraftSpend(freshSpend()); setPurchaseWishId(null); setSheet("addSpend"); }
-
-  // FIX #3 + #5: editing a transfer adjusts the goal by the difference,
-  // and edited amounts are validated as positive
-  function saveSpend() {
-    const amt = round2(editSpend.amount);
-    if (!amt || amt <= 0) { showToast("Amount must be above zero"); return; }
-    if (!isDate(editSpend.date)) { showToast("Choose a date"); return; }
-    const orig = spending.find(x=>x.id===editSpend.id);
-    const updated = {...editSpend, amount:amt};
-    if (orig && (orig.type==="Transfer to Savings"||orig.type==="Investment") && orig.goalId) {
-      applyGoalDelta(orig.goalId, amt - orig.amount);
-    }
-    setSpending(s=>s.map(x=>x.id===updated.id?updated:x));
-    setEditSpend(null); setSheet(null); showToast("Updated ✓");
-  }
-
-  function addWish() {
-    const price = round2(draftWish.price);
-    if (!draftWish.name || !price || price <= 0) { showToast("Add a name and price above zero"); return; }
-    // NEW (v5): "how long have you wanted this?" captured at creation —
-    // the first verdict is meaningful instead of always "Impulse buy"
-    const daysWanted = Math.max(0, Math.round(parseFloat(draftWish.daysWanted)||0));
-    setWishlist(w=>[...w,{id:Date.now(),...draftWish,price,daysWanted,quizScore:null,savedAnswers:{}}]);
-    setDraftWish({name:"",price:"",category:spendCats.includes("Clothing")?"Clothing":spendCats[0]||"Other",daysWanted:""}); setSheet(null); showToast("Added to wishlist ✓");
-  }
-
-  // FIX #5: goals validated — target must be positive, starting amount non-negative
-  function addGoal() {
-    const target = round2(draftGoal.target);
-    const current = round2(draftGoal.current);
-    if (!draftGoal.name || !target || target <= 0) { showToast("Add a name and target above zero"); return; }
-    if (current < 0) { showToast("Saved amount can't be negative"); return; }
-    setGoals(g=>[...g,{id:Date.now(),name:draftGoal.name,target,current}]);
-    setDraftGoal({name:"",target:"",current:""}); setSheet(null); showToast("Goal created ✓");
-  }
-  function saveGoal() {
-    const target = round2(editGoal.target);
-    const current = round2(editGoal.current);
-    if (!editGoal.name || !target || target <= 0 || isNaN(current) || current < 0) {
-      showToast("Check the name and amounts"); return;
-    }
-    setGoals(g=>g.map(x=>x.id===editGoal.id?{...editGoal,target,current}:x));
-    setEditGoal(null); setSheet(null); showToast("Goal updated ✓");
-  }
-  function deleteGoal() { setGoals(g=>g.filter(x=>x.id!==editGoal.id)); setEditGoal(null); setSheet(null); showToast("Goal deleted"); }
-
-  // FIX #5: recurring amounts validated as positive — a negative recurring
-  // expense used to silently INCREASE free-to-spend
-  function addRecurring() {
-    const amt = round2(draftRecurr.amount);
-    if (!draftRecurr.name || !amt || amt <= 0) { showToast("Add a name and amount above zero"); return; }
-    setRecurring(r=>[...r,{id:Date.now(),...draftRecurr,amount:amt}]);
-    setDraftRecurr({name:"",category:spendCats[0]||"Other",amount:"",dayOfMonth:1});
-    setSettingsPage("spending"); setSheet("settings"); showToast("Recurring added ✓");
-  }
-  function saveRecurring() {
-    const amt = round2(editRecurr.amount);
-    if (!editRecurr.name || !amt || amt <= 0) { showToast("Amount must be above zero"); return; }
-    setRecurring(r=>r.map(x=>x.id===editRecurr.id?{...editRecurr,amount:amt}:x));
-    setEditRecurr(null); setSettingsPage("spending"); setSheet("settings"); showToast("Updated ✓");
-  }
-  function deleteRecurring() { setRecurring(r=>r.filter(x=>x.id!==editRecurr.id)); setEditRecurr(null); setSettingsPage("spending"); setSheet("settings"); showToast("Deleted"); }
-
-  function addSpendCat() {
-    const name = newCatName.trim();
-    if (!name||spendCats.includes(name)) return;
-    setSpendCats(c=>[...c,name]);
-    // NEW (v5): bucket assignment happens at creation — no more invisible
-    // "unassigned" categories
-    if (newCatBucket) {
-      setBudget(bg=>bg.map(b=>String(b.id)===newCatBucket?{...b,cats:[...(b.cats||[]),name]}:b));
-    }
-    showToast(newCatBucket?"Category added ✓":"Category added — no bucket yet");
-    setNewCatName(""); setNewCatBucket("");
-  }
-
-  // FIX #6: deleting a category that's in use is blocked (would leave ghost
-  // categories on transactions/recurring); unused ones are also cleaned out
-  // of budget bucket assignments
-  function removeSpendCat(cat) {
-    const usedBy = [];
-    if (spending.some(s=>s.category===cat))  usedBy.push("transactions");
-    if (recurring.some(r=>r.category===cat)) usedBy.push("recurring bills");
-    if (wishlist.some(w=>w.category===cat))  usedBy.push("wishlist items");
-    if (usedBy.length) { showToast(`"${cat}" is used by ${usedBy.join(" & ")}`); return; }
-    setSpendCats(c=>c.filter(x=>x!==cat));
-    setBudget(bg=>bg.map(b=>({...b,cats:(b.cats||[]).filter(c=>c!==cat)})));
-    showToast("Category removed");
-  }
-
-  function submitQuiz() {
-    let score=5;
-    QUIZ_Q.forEach((q,i)=>{ if(quizAns[i]==="yes") score+=q.w; });
-    const norm=Math.max(0,Math.min(score,10));
-    setWishlist(w=>w.map(x=>x.id===quizItem.id?{...x,quizScore:norm,savedAnswers:quizAns}:x));
-    setQuizItem(null); setQuizAns({});
-  }
-
-  function clearAllData() {
-    setGoals([]); setWishlist([]); setSpending([]); setRecurring([]);
-    setBudget(DEFAULT_BUDGET); setSpendCats(DEFAULT_SPEND_CATS);
-    setMonthlyPay(0); setMonthlyHours(160); setPaydayDay(6);
-    setEditGoal(null); setEditSpend(null); setEditRecurr(null);
-    setQuizItem(null); setQuizAns({});
-    setPeriodIdx(0); setExpandedBucket(null);
-    setHideChecklist(false); setNewCatBucket(""); setPurchaseWishId(null); // NEW (v5)
-    ["mf:goals","mf:wishlist","mf:spending","mf:recurring","mf:budget",
-     "mf:pay","mf:hours","mf:paydayday","mf:spendcats",K_CHECKLIST,K_BACKUP_AT,K_UNDO,K_DAMAGED].forEach(k=>storageDelete(k));
-    setLastBackup(null); setCanUndo(false);
-    setConfirmClear(false); setSheet(null);
-  }
-
-  const restoreUI = (
-    <>
-      <input ref={fileRef} type="file" accept=".json,application/json" onChange={pickBackup} style={{display:"none"}} aria-label="Backup file"/>
-      {restoreError && <div role="alert" style={{background:"#fff0ee",borderRadius:10,padding:"10px 14px",fontFamily:T.sans,fontSize:13,color:"#8f4a3b",lineHeight:1.5}}>{restoreError}</div>}
-      {restoreAsk && (
-        <div style={{background:T.paper,borderRadius:12,padding:16,display:"grid",gap:10}}>
-          <div style={{fontFamily:T.sans,fontSize:13,color:T.ink,lineHeight:1.5}}>
-            <strong>Backup from {isDate(restoreAsk.date)?localDate(restoreAsk.date).toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric"}):"unknown date"}</strong><br/>
-            {restoreAsk.data.spending.length} transactions · {restoreAsk.data.goals.length} goals · {restoreAsk.data.wishlist.length} wishlist items · {restoreAsk.data.recurring.length} bills<br/>
-            This replaces everything in the app now.
-          </div>
-          <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
-            <Btn variant="outline" onClick={()=>setRestoreAsk(null)}>Cancel</Btn>
-            <Btn variant="primary" onClick={doRestore}>Restore</Btn>
-          </div>
+  const Page = PAGES[tab], title = tab==="home"?"me, first.":TABS.find(t=>t[0]===tab)[1];
+  return <div className="mf" style={SHELL}><style>{CSS}</style>{files}{strip}
+    <div aria-hidden={wins.length?true:undefined}>
+      <Header title={title}>
+        {tab==="home"&&<button type="button" aria-label="Settings" onClick={()=>open("settings")} style={{width:48,height:48,flex:"none",boxSizing:"border-box",borderRadius:17,border:`1px solid ${C.ivory}`,display:"flex",alignItems:"center",justifyContent:"center"}}><Icon name="gear" size={22} w={1.5}/></button>}
+        {tab==="spending"&&<AddBtn label="Add an expense" onClick={()=>open("add")}/>}
+        {tab==="budget"&&<AddBtn icon="sliders" onClick={()=>open("budget")}>Edit</AddBtn>}
+        {tab==="savings"&&<AddBtn label="Add a goal" onClick={()=>open("goal",{})}/>}
+        {tab==="wishlist"&&<AddBtn label="Add a wish" onClick={()=>open("wish")}/>}
+      </Header>
+      <Main style={{minHeight:"calc(100dvh - 122px - env(safe-area-inset-top))",paddingBottom:"calc(110px + env(safe-area-inset-bottom))"}}>
+        {saveFailed&&<section role="alert" style={{border:`1.5px solid ${C.red}`,borderRadius:24,padding:"18px 20px",...COL(14)}}><div><H2 style={{color:C.red}}>Your last change isn’t saved</H2><p style={{margin:"6px 0 0"}}>Your phone’s storage may be full. Back up now, before you close the app.</p></div><Btn onClick={backUp}>Back up now</Btn></section>}
+        <Page a={a}/>
+      </Main>
+      <nav aria-label="Main" style={{position:"fixed",left:0,right:0,bottom:0,zIndex:4,background:C.ivory,borderTop:`1px solid ${C.line}`,paddingBottom:"max(12px, env(safe-area-inset-bottom))"}}>
+        <div style={{maxWidth:480,margin:"0 auto",boxSizing:"border-box",padding:"10px 8px 0",display:"grid",gridTemplateColumns:"repeat(5,minmax(0,1fr))",fontSize:12}}>
+          {TABS.map(([id,n])=><button type="button" key={id} aria-current={tab===id?"page":undefined} onClick={()=>{ if (tab===id) window.scrollTo({top:0,behavior:"smooth"}); a.goTo(id); }} style={{color:tab===id?C.green:C.grey,fontWeight:tab===id?600:400,display:"flex",flexDirection:"column",alignItems:"center",gap:5,height:48}}><Icon name={id} size={24} w={tab===id?2:1.5}/>{n}</button>)}
         </div>
-      )}
-    </>
-  );
-
-  // v6: something stored can't be read — stop, explain, overwrite nothing
-  if (loadProblem) return (
-    <div style={{minHeight:"100dvh",background:T.cream,color:T.ink,padding:"72px 20px 40px"}}>
-      <div style={{maxWidth:440,margin:"0 auto",display:"grid",gap:14}}>
-        <h2 style={{fontFamily:T.serif,fontStyle:"italic",fontWeight:300,fontSize:28,margin:0}}>
-          {loadProblem.blocked ? "This browser is blocking storage" : "Some of your data can't be read"}
-        </h2>
-        <div style={{fontFamily:T.sans,fontSize:14,lineHeight:1.6}}>
-          {loadProblem.blocked
-            ? "The app can't save anything here. Turn off private browsing, or open the app from your home screen icon."
-            : `The problem is in: ${loadProblem.bad.join(", ")}. Nothing has been changed or deleted.`}
-        </div>
-        {!loadProblem.blocked && <>
-          <Btn variant="primary" onClick={()=>fileRef.current.click()}>Restore from a backup</Btn>
-          <Btn variant="outline" onClick={()=>sendFile(`me-first-damaged-${todayLocalISO()}.json`, JSON.stringify(readRaw(),null,2))}>Save the damaged data as a file</Btn>
-          <Btn variant="outline" onClick={continueWithReadable}>Continue without the damaged part</Btn>
-          {restoreUI}
-        </>}
-      </div>
+      </nav>
     </div>
-  );
-
-  if (!ready) return (
-    <div style={{display:"flex",alignItems:"center",justifyContent:"center",height:"100dvh",fontFamily:T.serif,fontSize:22,fontStyle:"italic",color:T.inkLight,background:T.cream}}>
-      loading your world…
-    </div>
-  );
-
-  const TABS = [
-    {id:"spending",label:"Spending",icon:"spending"},
-    {id:"budget",  label:"Budget",  icon:"budget"  },
-    {id:"home",    label:"Home",    icon:"home"     },
-    {id:"savings", label:"Savings", icon:"savings"  },
-    {id:"wishlist",label:"Wishlist",icon:"wishlist" },
-  ];
-
-  return (
-    <div style={{fontFamily:T.serif,background:T.cream,minHeight:"100dvh",paddingBottom:72,color:T.ink}}>
-      <style>{`
-        @import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,500;1,300;1,400&family=DM+Sans:wght@300;400;500&display=swap');
-        body{margin:0;background:#faf6f0;}
-        *{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
-        ::-webkit-scrollbar{display:none;}
-        input[type=number]::-webkit-outer-spin-button,input[type=number]::-webkit-inner-spin-button{-webkit-appearance:none;}
-        button:active{opacity:0.75;}
-      `}</style>
-
-      {/* Header */}
-      <div style={{background:T.ink,color:T.cream,padding:"44px 20px 14px",position:"sticky",top:0,zIndex:100}}>
-        <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",maxWidth:480,margin:"0 auto"}}>
-          <div>
-            <div style={{fontSize:22,fontWeight:300,fontStyle:"italic",letterSpacing:1}}>me, first.</div>
-            <div style={{fontFamily:T.sans,fontSize:9,letterSpacing:3,opacity:0.45,textTransform:"uppercase"}}>your money, your rules</div>
-          </div>
-          <button onClick={()=>setSheet("settings")} style={{background:"none",border:`1px solid rgba(255,255,255,0.2)`,borderRadius:10,width:38,height:38,cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center"}}>
-            <Icon name="settings" size={18} color={T.cream} strokeWidth={1.3}/>
-          </button>
-        </div>
-      </div>
-
-      <div style={{padding:"20px 16px",maxWidth:480,margin:"0 auto"}}>
-
-        {/* v6: stays up until saving works again */}
-        {saveFailed.length>0 && (
-          <div role="alert" style={{background:"#fff0ee",border:"1.5px solid #8f4a3b",borderRadius:14,padding:16,marginBottom:12,display:"grid",gap:10}}>
-            <div style={{fontFamily:T.sans,fontSize:14,lineHeight:1.5,color:"#8f4a3b"}}>
-              <strong>Your latest changes are not saved.</strong> The phone's storage may be full or blocked. Back up now, before you close the app.
-            </div>
-            <Btn variant="primary" onClick={backUp}>Back up now</Btn>
-          </div>
-        )}
-
-        {/* ════ HOME ════ */}
-        {tab==="home" && (
-          <div style={{display:"grid",gap:12}}>
-            {/* NEW (v5): persistent setup checklist — derived purely from
-                existing state, shows until every step is done or dismissed */}
-            {(()=>{
-              const steps = [
-                {done: monthlyPay>0,      label:"Add your income & payday in ⚙ Settings"},
-                {done: goals.length>0,    label:"Create a savings goal"},
-                {done: spending.length>0, label:"Log your first expense"},
-                {done: recurring.length>0,label:"Add a recurring bill (rent, livery…)"},
-              ];
-              if (hideChecklist || steps.every(s=>s.done)) return null;
-              return (
-                <Card style={{background:T.cream}}>
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
-                    <div style={{fontFamily:T.serif,fontStyle:"italic",fontSize:18,color:T.ink}}>Getting set up 🌿</div>
-                    <button onClick={()=>{setHideChecklist(true);storageSet(K_CHECKLIST,true);}} style={{background:"none",border:"none",cursor:"pointer",padding:4,opacity:0.4}}>
-                      <Icon name="close" size={16} color={T.ink}/>
-                    </button>
-                  </div>
-                  {steps.map((s,i)=>(
-                    <div key={i} style={{fontFamily:T.sans,fontSize:13,color:s.done?T.sage:T.inkLight,marginTop:6,display:"flex",gap:8,alignItems:"center"}}>
-                      <span>{s.done?"✅":"⬜"}</span>
-                      <span style={{textDecoration:s.done?"line-through":"none",opacity:s.done?0.7:1}}>{s.label}</span>
-                    </div>
-                  ))}
-                </Card>
-              );
-            })()}
-
-            {/* v6: weekly backup reminder */}
-            {hasData && saveFailed.length===0 && (daysSinceBackup===null || daysSinceBackup>=7) && (
-              <Card style={{background:T.paper,padding:"12px 16px",display:"flex",alignItems:"center",gap:12}}>
-                <div style={{fontFamily:T.sans,fontSize:13,lineHeight:1.4,flex:1}}>
-                  <strong style={{fontWeight:500}}>Time to back up</strong><br/>Last backup: {backupText}
-                </div>
-                <Btn variant="primary" style={{padding:"10px 16px"}} onClick={backUp}>Back up</Btn>
-              </Card>
-            )}
-
-            <Card style={{background:T.ink,color:T.cream}}>
-              <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start"}}>
-                <div>
-                  <Label style={{color:"rgba(250,246,240,0.4)"}}>Next payday</Label>
-                  <div style={{fontSize:52,fontWeight:300,lineHeight:1,fontFamily:T.serif}}>{daysLeft}</div>
-                  <div style={{fontStyle:"italic",fontSize:16,opacity:0.55,marginTop:2}}>days to go</div>
-                </div>
-                <div style={{textAlign:"right"}}>
-                  <div style={{fontFamily:T.sans,fontSize:12,opacity:0.4}}>{payday.toLocaleDateString("en-GB",{day:"numeric",month:"long"})}</div>
-                  <div style={{marginTop:6,fontFamily:T.sans,fontSize:13}}>
-                    <span style={{opacity:0.45}}>left to spend </span>
-                    <span style={{color:remaining>=0?"#a8d4a0":"#d4a0a0",fontWeight:500}}>{fmt(remaining)}</span>
-                  </div>
-                  {nowSaved>0 && (
-                    <div style={{marginTop:3,fontFamily:T.sans,fontSize:11,opacity:0.45}}>
-                      incl. <span style={{color:"#a8d4a0"}}>{fmt(nowSaved)}</span> set aside 🌿
-                    </div>
-                  )}
-                  <div style={{marginTop:4,fontFamily:T.sans,fontSize:11,opacity:0.35}}>
-                    if you save €{SAVE_RATE}/day<br/>
-                    <span style={{color:"#a8d4a0"}}>+{fmt(SAVE_RATE*daysLeft)} by payday</span>
-                  </div>
-                </div>
-              </div>
-            </Card>
-
-            {recurring.length>0 && (
-              <>
-                <div style={{fontStyle:"italic",fontSize:18,marginTop:4}}>Recurring this month</div>
-                <Card style={{background:T.paper,padding:"12px 16px"}}>
-                  {recurring.map(r=>(
-                    <div key={r.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8,fontFamily:T.sans,fontSize:13}}>
-                      <div style={{display:"flex",gap:8,alignItems:"center"}}>
-                        <Icon name="repeat" size={14} color={T.clay}/>
-                        <span>{r.name}</span>
-                        <span style={{fontSize:11,color:T.inkLight}}>day {r.dayOfMonth}</span>
-                      </div>
-                      <span style={{fontWeight:500,color:T.clay}}>{fmt(r.amount)}</span>
-                    </div>
-                  ))}
-                  <div style={{borderTop:`1px solid ${T.border}`,paddingTop:8,marginTop:4,display:"flex",justifyContent:"space-between",fontFamily:T.sans,fontSize:13}}>
-                    <span style={{color:T.inkLight}}>Total recurring</span>
-                    <span style={{fontWeight:600,color:T.clay}}>{fmt(recurringTotal)}</span>
-                  </div>
-                </Card>
-              </>
-            )}
-
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:4}}>
-              <div style={{fontStyle:"italic",fontSize:18}}>This Period</div>
-              <span style={{fontFamily:T.sans,fontSize:18,fontWeight:500,color:T.clay}}>{fmt(nowSpend)}</span>
-            </div>
-            <Card>
-              {Object.entries(nowSpentByCat).sort((a,b)=>b[1]-a[1]).slice(0,4).map(([cat,amt])=>(
-                <div key={cat} style={{marginBottom:12}}>
-                  <div style={{display:"flex",justifyContent:"space-between",fontFamily:T.sans,fontSize:13,marginBottom:5}}>
-                    <span style={{color:getCatColor(cat,budget),fontWeight:500}}>{cat}</span><span style={{fontWeight:500}}>{fmt(amt)}</span>
-                  </div>
-                  <Bar pct={amt/nowMaxCat*100} color={getCatColor(cat,budget)}/>
-                </div>
-              ))}
-              <Btn variant="outline" style={{width:"100%",marginTop:6}} onClick={()=>setTab("spending")}>View full spending log</Btn>
-            </Card>
-
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginTop:4}}>
-              <div style={{fontStyle:"italic",fontSize:18}}>Savings</div>
-              <button onClick={()=>setTab("savings")} style={{background:"none",border:"none",cursor:"pointer",fontFamily:T.sans,fontSize:12,color:T.inkLight}}>See all</button>
-            </div>
-            {goals.slice(0,2).map(g=>{
-              const pct=Math.min(g.current/g.target*100,100);
-              return (
-                <Card key={g.id}>
-                  <div style={{display:"flex",justifyContent:"space-between",marginBottom:8}}>
-                    <div style={{fontStyle:"italic",fontSize:16}}>{g.name}</div>
-                    <div style={{fontFamily:T.sans,fontSize:12,color:T.sage,fontWeight:500}}>{Math.round(pct)}%</div>
-                  </div>
-                  <Bar pct={pct} color={T.sage} style={{marginBottom:6}}/>
-                  <div style={{display:"flex",justifyContent:"space-between",fontFamily:T.sans,fontSize:12}}>
-                    <span style={{color:T.sage,fontWeight:500}}>{fmt(g.current)}</span>
-                    <span style={{color:T.inkLight}}>{fmt(g.target)}</span>
-                  </div>
-                </Card>
-              );
-            })}
-          </div>
-        )}
-
-        {/* ════ SPENDING ════ */}
-        {tab==="spending" && (
-          <div style={{display:"grid",gap:12}}>
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-              <h2 style={{fontStyle:"italic",fontWeight:300,fontSize:26}}>Spending</h2>
-              <Btn variant="primary" icon="plus" onClick={openAddSpend}>Add</Btn>
-            </div>
-
-            <Card style={{background:T.paper,padding:"12px 16px"}}>
-              <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:2}}>
-                <button onClick={()=>setPeriodIdx(i=>Math.min(i+1,periods.length-1))} style={{background:"none",border:"none",cursor:"pointer",padding:6,opacity:periodIdx>=periods.length-1?0.3:1}}>
-                  <Icon name="chevron" size={18} color={T.ink} strokeWidth={1.5} style={{transform:"rotate(180deg)"}}/>
-                </button>
-                <div style={{textAlign:"center"}}>
-                  <div style={{fontFamily:T.sans,fontSize:12,color:T.inkLight}}>{curPeriod.label}</div>
-                  <div style={{fontSize:24,fontWeight:300,fontStyle:"italic"}}>{fmt(periodSpend)}</div>
-                  {periodSaved>0 && (
-                    <div style={{fontFamily:T.sans,fontSize:11,color:T.sage}}>+ {fmt(periodSaved)} to savings &amp; investments</div>
-                  )}
-                </div>
-                <button onClick={()=>setPeriodIdx(i=>Math.max(i-1,0))} style={{background:"none",border:"none",cursor:"pointer",padding:6,opacity:periodIdx<=0?0.3:1}}>
-                  <Icon name="chevron" size={18} color={T.ink} strokeWidth={1.5}/>
-                </button>
-              </div>
-              <Bar pct={freeToSpend>0?periodOutflow/freeToSpend*100:0} color={periodOutflow>freeToSpend?T.clay:T.sand} style={{marginTop:8}}/>
-              <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,textAlign:"center",marginTop:5}}>
-                {periodIdx===0
-                  ? (remaining>=0?`${fmt(remaining)} free to spend · ${fmt(recurringTotal)} reserved for bills`:`${fmt(Math.abs(remaining))} over your free budget`)
-                  : `${fmt(periodOutflow)} total out this period`}
-              </div>
-            </Card>
-
-            {recurring.length>0 && (
-              <Card style={{background:T.paper,padding:"14px 16px",borderLeft:`3px solid ${T.clay}`}}>
-                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10}}>
-                  <div style={{display:"flex",gap:8,alignItems:"center"}}>
-                    <Icon name="repeat" size={16} color={T.clay}/>
-                    <Label style={{marginBottom:0,color:T.clay}}>Recurring this month</Label>
-                  </div>
-                  <button onClick={()=>{setSettingsPage("spending");setSheet("settings");}} style={{background:"none",border:"none",cursor:"pointer",fontFamily:T.sans,fontSize:11,color:T.inkLight}}>Manage</button>
-                </div>
-                {recurring.map(r=>(
-                  <div key={r.id} style={{display:"flex",justifyContent:"space-between",marginBottom:8,fontFamily:T.sans,fontSize:13}}>
-                    <span>{r.name} <span style={{fontSize:11,color:T.inkLight}}>· day {r.dayOfMonth}</span></span>
-                    <span style={{fontWeight:500,color:T.clay}}>{fmt(r.amount)}</span>
-                  </div>
-                ))}
-                <div style={{borderTop:`1px solid ${T.border}`,paddingTop:8,display:"flex",justifyContent:"space-between",fontFamily:T.sans,fontSize:13}}>
-                  <span style={{color:T.inkLight}}>Monthly total</span>
-                  <span style={{fontWeight:600,color:T.clay}}>{fmt(recurringTotal)}</span>
-                </div>
-              </Card>
-            )}
-
-            {recurring.length===0 && spending.length>0 && (
-              <button onClick={()=>{setSettingsPage("spending");setSheet("settings");}} style={{background:"none",border:`1.5px dashed ${T.border}`,borderRadius:14,padding:"12px 16px",cursor:"pointer",display:"flex",gap:10,alignItems:"center",width:"100%",textAlign:"left"}}>
-                <Icon name="repeat" size={16} color={T.inkLight}/>
-                <span style={{fontFamily:T.sans,fontSize:13,color:T.inkLight,flex:1}}>Add recurring bills like rent or subscriptions</span>
-                <Icon name="chevron" size={16} color={T.inkLight}/>
-              </button>
-            )}
-
-            {Object.entries(spentByCat).length>0 && (
-              <Card>
-                <Label>By category</Label>
-                {Object.entries(spentByCat).sort((a,b)=>b[1]-a[1]).map(([cat,amt])=>(
-                  <div key={cat} style={{marginBottom:10}}>
-                    <div style={{display:"flex",justifyContent:"space-between",fontFamily:T.sans,fontSize:13,marginBottom:4}}>
-                      <span style={{color:getCatColor(cat,budget),fontWeight:500}}>{cat}</span><span style={{fontWeight:500}}>{fmt(amt)}</span>
-                    </div>
-                    <Bar pct={amt/maxCat*100} color={getCatColor(cat,budget)}/>
-                  </div>
-                ))}
-              </Card>
-            )}
-
-            {curPeriod.items.length>0 && (
-              <>
-                <div style={{fontStyle:"italic",fontSize:16,opacity:0.6,marginTop:4}}>Transactions</div>
-                {[...curPeriod.items].sort((a,b)=>localDate(b.date)-localDate(a.date)).map((s,idx)=>{
-                  // FIX (v3): transfers/investments get their own color, not the old category's
-                  const catColor = s.type==="Transfer to Savings" ? T.sage
-                                 : s.type==="Investment" ? T.teal
-                                 : getCatColor(s.category, budget);
-                  return (
-                  <SwipeableRow key={s.id} hintOnMount={idx===0}
-                    onEdit={()=>{setEditSpend({...s});setSheet("editSpend");}}
-                    onDelete={()=>{deleteSpendById(s.id);showToast("Deleted");}}
-                  >
-                    <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",background:T.white,padding:"12px 14px",boxShadow:`0 1px 8px rgba(70,49,38,0.06)`}}>
-                      <div style={{display:"flex",gap:12,alignItems:"center",flex:1}}>
-                        <div style={{background:catColor+"18",border:`1.5px solid ${catColor}30`,borderRadius:12,width:42,height:42,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}>
-                          <CatEmoji cat={s.category} size={20}/>
-                        </div>
-                        <div style={{flex:1,minWidth:0}}>
-                          <div style={{fontFamily:T.sans,fontSize:14,fontWeight:500,marginBottom:2}}>{s.name||s.category}</div>
-                          <div style={{display:"flex",gap:6,alignItems:"center",flexWrap:"wrap"}}>
-                            <span style={{fontFamily:T.sans,fontSize:11,color:T.inkLight}}>
-                              {localDate(s.date).toLocaleDateString("en-GB",{day:"numeric",month:"short"})}
-                            </span>
-                            <span style={{fontFamily:T.sans,fontSize:11,color:catColor,fontWeight:500}}>{s.category}</span>
-                            {s.type&&s.type!=="Expense"&&<TypeBadge type={s.type}/>}
-                          </div>
-                        </div>
-                      </div>
-                      <div style={{fontFamily:T.sans,fontSize:15,fontWeight:500,color:s.type==="Transfer to Savings"?T.sage:s.type==="Investment"?T.teal:T.clay,flexShrink:0}}>{fmt(s.amount)}</div>
-                    </div>
-                  </SwipeableRow>
-                  );
-                })}
-              </>
-            )}
-
-            {curPeriod.items.length===0 && spending.length===0 && (
-              <EmptyState emoji="💸" title="No expenses yet"
-                subtitle={"Log your first expense to start tracking.\nEven a coffee counts."}
-                action="Log first expense" onAction={openAddSpend}/>
-            )}
-            {curPeriod.items.length===0 && spending.length>0 && (
-              <Card style={{textAlign:"center",padding:32}}>
-                <div style={{fontStyle:"italic",fontSize:16,opacity:0.4,marginBottom:8}}>Nothing logged this period</div>
-                <Btn variant="outline" style={{margin:"0 auto"}} icon="plus" onClick={openAddSpend}>Add expense</Btn>
-              </Card>
-            )}
-          </div>
-        )}
-
-        {/* ════ SAVINGS ════ */}
-        {tab==="savings" && (
-          <div style={{display:"grid",gap:12}}>
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-              <h2 style={{fontStyle:"italic",fontWeight:300,fontSize:26}}>Savings Goals</h2>
-              <Btn variant="primary" icon="plus" onClick={()=>setSheet("addGoal")}>Add</Btn>
-            </div>
-            {goals.length>0 && (()=>{
-              const totalSaved  = goals.reduce((a,g)=>a+g.current,0);
-              const totalTarget = goals.reduce((a,g)=>a+g.target,0);
-              const overallPct  = totalTarget>0?Math.min(totalSaved/totalTarget*100,100):0;
-              return (
-                <Card style={{background:T.ink,color:T.white}}>
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-end",marginBottom:12}}>
-                    <div>
-                      <Label style={{color:"rgba(250,246,240,0.4)"}}>Total saved</Label>
-                      <div style={{fontSize:28,fontWeight:300,fontStyle:"italic",color:T.sage}}>{fmt(totalSaved)}</div>
-                    </div>
-                    <div style={{textAlign:"right"}}>
-                      <Label style={{color:"rgba(250,246,240,0.4)"}}>Target</Label>
-                      <div style={{fontSize:18,fontWeight:300,fontStyle:"italic",opacity:0.5}}>{fmt(totalTarget)}</div>
-                    </div>
-                  </div>
-                  <div style={{height:8,borderRadius:100,background:"rgba(255,255,255,0.12)",overflow:"hidden"}}>
-                    <div style={{height:"100%",width:`${overallPct}%`,background:T.sage,borderRadius:100,transition:"width 0.8s ease"}}/>
-                  </div>
-                  <div style={{fontFamily:T.sans,fontSize:11,opacity:0.35,marginTop:6,textAlign:"right"}}>{Math.round(overallPct)}% of all goals</div>
-                </Card>
-              );
-            })()}
-            {goals.length===0 && (
-              <EmptyState emoji="🌱" title="No goals yet"
-                subtitle="What are you saving towards? A trip, an emergency fund, something you've been dreaming of?"
-                action="Create first goal" onAction={()=>setSheet("addGoal")}/>
-            )}
-            {goals.map(g=>{
-              const pct=Math.min(g.current/g.target*100,100);
-              const daysTo=g.current>=g.target?0:Math.ceil((g.target-g.current)/SAVE_RATE);
-              return (
-                <Card key={g.id} onClick={()=>{setEditGoal({...g});setSheet("editGoal");}}>
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
-                    <div style={{fontStyle:"italic",fontSize:20}}>{g.name}</div>
-                    <Icon name="chevron" size={18} color={T.inkLight}/>
-                  </div>
-                  <Bar pct={pct} color={T.sage} style={{marginBottom:8}}/>
-                  <div style={{display:"flex",justifyContent:"space-between",fontFamily:T.sans,fontSize:13}}>
-                    <span style={{color:T.sage,fontWeight:500}}>{fmt(g.current)}</span>
-                    <span style={{color:T.inkLight}}>{fmt(g.target)}</span>
-                  </div>
-                  <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,marginTop:5}}>
-                    {daysTo===0?"🎉 Goal reached!":`~${daysTo} days at €${SAVE_RATE}/day`}
-                  </div>
-                </Card>
-              );
-            })}
-          </div>
-        )}
-
-        {/* ════ WISHLIST ════ */}
-        {tab==="wishlist" && (
-          <div style={{display:"grid",gap:12}}>
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-              <h2 style={{fontStyle:"italic",fontWeight:300,fontSize:26}}>Wishlist</h2>
-              <Btn variant="primary" icon="plus" onClick={()=>setSheet("addWish")}>Add</Btn>
-            </div>
-            {hourlyRate>0 && (
-              <div style={{background:T.cream,borderRadius:10,padding:"10px 14px",display:"flex",gap:8,alignItems:"center",border:`1px solid ${T.border}`}}>
-                <span style={{fontFamily:T.sans,fontSize:12,color:T.inkLight}}>Your time is worth</span>
-                <span style={{fontFamily:T.sans,fontSize:14,fontWeight:600,color:T.ink}}>€{hourlyRate.toFixed(2)}/hr</span>
-                <span style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,marginLeft:"auto"}}>{fmt(monthlyPay)} · {monthlyHours}h</span>
-              </div>
-            )}
-            {wishlist.length===0 && (
-              <EmptyState emoji="✨" title="Your wishlist is empty"
-                subtitle="Add things you're tempted to buy. The impulse quiz will help you decide if it's worth it — or just a moment."
-                action="Add first item" onAction={()=>setSheet("addWish")}/>
-            )}
-            {wishlist.map(item=>{
-              const score = impulseScore(item.daysWanted, item.quizScore);
-              const {text, color, bg} = impulseLabel(score);
-              const hours = hourlyRate>0 ? (item.price/hourlyRate).toFixed(1) : "—";
-              const steps = [15,35,55,75,90];
-              const activeStep = steps.findIndex(s=>score<s);
-              const filledSteps = activeStep===-1 ? 5 : activeStep;
-              return (
-                <Card key={item.id} style={{padding:"16px 16px"}}>
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:12}}>
-                    <div style={{flex:1,minWidth:0,paddingRight:8}}>
-                      <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:4}}>
-                        <CatEmoji cat={item.category} size={14}/>
-                        <span style={{fontFamily:T.sans,fontSize:10,letterSpacing:1.5,textTransform:"uppercase",color:T.inkLight}}>{item.category}</span>
-                      </div>
-                      <div style={{fontStyle:"italic",fontSize:19,color:T.ink,lineHeight:1.2}}>{item.name}</div>
-                    </div>
-                    <button onClick={()=>setWishlist(w=>w.filter(x=>x.id!==item.id))} style={{background:"none",border:"none",cursor:"pointer",padding:4,opacity:0.25,flexShrink:0}}>
-                      <Icon name="trash" size={15} color={T.ink}/>
-                    </button>
-                  </div>
-                  <div style={{display:"flex",gap:0,marginBottom:14}}>
-                    <div style={{flex:1,background:T.paper,borderRadius:"10px 0 0 10px",padding:"8px 12px"}}>
-                      <div style={{fontFamily:T.sans,fontSize:10,color:T.inkLight,marginBottom:2}}>PRICE</div>
-                      <div style={{fontFamily:T.sans,fontSize:16,fontWeight:600,color:T.ink}}>{fmt(item.price)}</div>
-                    </div>
-                    <div style={{flex:1,background:T.paper,borderRadius:"0 10px 10px 0",padding:"8px 12px",borderLeft:`1px solid ${T.border}`}}>
-                      <div style={{fontFamily:T.sans,fontSize:10,color:T.inkLight,marginBottom:2}}>HOURS OF WORK</div>
-                      <div style={{fontFamily:T.sans,fontSize:16,fontWeight:600,color:T.inkLight}}>{hours}h</div>
-                    </div>
-                  </div>
-                  <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:6}}>
-                    <Pill color={color} bg={bg}>{text}</Pill>
-                    <div style={{display:"flex",gap:5,alignItems:"center"}}>
-                      {[0,1,2,3,4].map(i=>(
-                        <div key={i} style={{width:i<filledSteps?10:8,height:i<filledSteps?10:8,borderRadius:"50%",background:i<filledSteps?color:T.border,transition:"all 0.4s ease"}}/>
-                      ))}
-                    </div>
-                  </div>
-                  {/* NEW (v5): the verdict shows its work */}
-                  <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,marginBottom:14}}>
-                    {item.daysWanted>0?`waited ${item.daysWanted}d of 30`:"just added"} · {item.quizScore!=null?`quiz ${item.quizScore}/10`:"quiz not taken yet"}
-                  </div>
-                  <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
-                    <Field label="Days wanted">
-                      <NumInput value={item.daysWanted} onChange={v=>setWishlist(w=>w.map(x=>x.id===item.id?{...x,daysWanted:Math.max(0,Math.round(v))}:x))}/>
-                    </Field>
-                    <div style={{display:"flex",alignItems:"flex-end"}}>
-                      <Btn variant={item.quizScore!=null?"outline":"primary"} style={{width:"100%",fontSize:13}} onClick={()=>{
-                        setQuizItem(item);
-                        setQuizAns(item.savedAnswers||{});
-                      }}>
-                        {item.quizScore!=null?"Retake quiz":"Take the quiz"}
-                      </Btn>
-                    </div>
-                  </div>
-                  {/* NEW (v3): mark as purchased → prefilled transaction sheet */}
-                  <Btn variant="sand" style={{width:"100%",marginTop:10,fontSize:13}} onClick={()=>{
-                    const cat = spendCats.includes(item.category) ? item.category
-                              : spendCats.includes("Other") ? "Other" : spendCats[0]||"Other";
-                    setDraftSpend({name:item.name,category:cat,amount:item.price,date:todayLocalISO(),type:"Expense",goalId:""});
-                    setPurchaseWishId(item.id);
-                    setSheet("addSpend");
-                  }}>I bought it — log the purchase 🛍️</Btn>
-                </Card>
-              );
-            })}
-          </div>
-        )}
-
-        {/* ════ BUDGET ════ */}
-        {tab==="budget" && (
-          <div style={{display:"grid",gap:12}}>
-            <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-              <h2 style={{fontStyle:"italic",fontWeight:300,fontSize:26}}>Budget Plan</h2>
-              <Btn variant="ghost" onClick={()=>{setSettingsPage("budget");setSheet("settings");}}>Edit %</Btn>
-            </div>
-            <Card style={{background:T.ink,color:T.white}}>
-              <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-end"}}>
-                <div>
-                  <Label style={{color:"rgba(250,246,240,0.4)"}}>Monthly income</Label>
-                  <div style={{fontSize:28,fontWeight:300,fontStyle:"italic"}}>{fmt(monthlyPay)}</div>
-                </div>
-                <div style={{textAlign:"right"}}>
-                  {/* FIX (v3): live number — was showing the static plan, ignoring actual spending */}
-                  <Label style={{color:"rgba(250,246,240,0.4)"}}>Left this period</Label>
-                  <div style={{fontSize:28,fontWeight:300,fontStyle:"italic",color:remaining>=0?"#a8d4a0":"#d4a0a0"}}>{fmt(remaining)}</div>
-                </div>
-              </div>
-              <div style={{fontFamily:T.sans,fontSize:10,opacity:0.3,marginTop:8}}>{nowPeriod.label} · {fmt(nowOutflow)} out of {fmt(freeToSpend)} free · {fmt(recurringTotal)} reserved for bills</div>
-            </Card>
-
-            {budget.map(b=>{
-              // FIX #9 + #10: bucketActual counts transfers/investments for
-              // savings/investment buckets, and includes recurring bills for
-              // spending buckets. Budget tab always uses the CURRENT period.
-              const bucketCats = b.cats || [];
-              const ideal = monthlyPay * b.pct / 100;
-              const actual = bucketActual(b, nowPeriod.items, recurring);
-              const bucketRec = b.kind==="spending" ? recurring.filter(r=>bucketCats.includes(r.category)).reduce((a,x)=>a+x.amount,0) : 0;
-              const over = actual > ideal;
-              const pct = ideal > 0 ? Math.min(actual/ideal*100,100) : 0;
-              const noCats = b.kind==="spending" && bucketCats.length === 0;
-              return (
-                <Card key={b.id||b.label} style={{padding:"14px 16px",borderLeft:`3px solid ${over?T.clay:b.color}`}}>
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"flex-start",marginBottom:10}}>
-                    <div>
-                      <div style={{fontStyle:"italic",fontSize:17,marginBottom:2}}>{b.label}</div>
-                      <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight}}>{b.pct}% of income · {fmt(ideal)} budget</div>
-                    </div>
-                    <div style={{textAlign:"right"}}>
-                      <div style={{fontFamily:T.sans,fontSize:18,fontWeight:500,color:over?T.clay:actual>0?T.sage:T.inkLight}}>{fmt(actual)}</div>
-                      {over && <div style={{fontFamily:T.sans,fontSize:11,color:T.clay}}>+{fmt(actual-ideal)} over</div>}
-                      {!over && actual>0 && <div style={{fontFamily:T.sans,fontSize:11,color:T.sage}}>{fmt(ideal-actual)} left</div>}
-                      {actual===0 && <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,opacity:0.5}}>nothing yet</div>}
-                    </div>
-                  </div>
-                  <div style={{height:6,borderRadius:100,background:T.paper,overflow:"hidden",marginBottom:6}}>
-                    <div style={{height:"100%",width:`${pct}%`,background:over?T.clay:b.color,borderRadius:100,transition:"width 0.7s"}}/>
-                  </div>
-                  {b.kind==="savings" && (
-                    <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight}}>Fills from "Transfer to Savings" transactions</div>
-                  )}
-                  {b.kind==="investment" && (
-                    <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight}}>Fills from "Investment" transactions</div>
-                  )}
-                  {noCats && (
-                    <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,opacity:0.6,fontStyle:"italic"}}>
-                      No categories linked — tap "Edit %" to connect spending
-                    </div>
-                  )}
-                  {b.kind==="spending" && !noCats && (
-                    <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight}}>
-                      {bucketCats.join(", ")}{bucketRec>0 && ` · incl. ${fmt(bucketRec)} recurring`}
-                    </div>
-                  )}
-                </Card>
-              );
-            })}
-            <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,textAlign:"center"}}>
-              Total: {round2(budget.reduce((a,b)=>a+b.pct,0))}%
-              {round2(budget.reduce((a,b)=>a+b.pct,0))!==100&&<span style={{color:T.clay}}> — should add up to 100%</span>}
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Bottom Nav */}
-      <div style={{position:"fixed",bottom:0,left:0,right:0,background:`rgba(250,246,240,0.96)`,backdropFilter:"blur(14px)",borderTop:`1px solid ${T.border}`,paddingBottom:20,paddingTop:8,zIndex:100}}>
-        <div style={{display:"flex",justifyContent:"space-around",maxWidth:480,margin:"0 auto"}}>
-          {TABS.map(t=>(
-            <button key={t.id} onClick={()=>setTab(t.id)} style={{display:"flex",flexDirection:"column",alignItems:"center",gap:4,background:"none",border:"none",cursor:"pointer",padding:"4px 12px",color:tab===t.id?T.ink:T.border,transition:"color 0.18s"}}>
-              <Icon name={t.icon} size={22} color={tab===t.id?T.ink:T.border} strokeWidth={tab===t.id?1.6:1.2}/>
-              <div style={{fontFamily:T.sans,fontSize:9,fontWeight:tab===t.id?500:400,letterSpacing:0.8,textTransform:"uppercase"}}>{t.label}</div>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* ══ Sheets ══ */}
-
-      {/* Add Spend */}
-      <Sheet open={sheet==="addSpend"} onClose={()=>{setSheet(null);setPurchaseWishId(null);}} title="Add transaction">
-        <div style={{display:"grid",gap:14}}>
-          {purchaseWishId!=null && (
-            <div style={{background:T.sage+"18",borderRadius:10,padding:"10px 14px",fontFamily:T.sans,fontSize:12,color:T.inkLight}}>
-              Logging a wishlist purchase — saving removes it from your wishlist. 🛍️
-            </div>
-          )}
-          {draftSpend.type==="Expense" && parseFloat(draftSpend.amount)>0 && (()=>{
-            const amt = parseFloat(draftSpend.amount)||0;
-            const afterSpend = remaining - amt; // remaining is always CURRENT period
-            const hoursEq = hourlyRate>0?(amt/hourlyRate).toFixed(1):"—";
-            const isOver = afterSpend < 0;
-            const bucketMatch = budget.find(b=>b.kind==="spending"&&(b.cats||[]).includes(draftSpend.category));
-            const bucketIdeal = bucketMatch ? monthlyPay*bucketMatch.pct/100 : 0;
-            const bucketNow = bucketMatch ? bucketActual(bucketMatch, nowPeriod.items, recurring) : 0;
-            const bucketAfter = bucketIdeal - bucketNow - amt;
-            const bucketOver = bucketAfter < 0;
-            return (
-              <div style={{background:isOver?"#fff0ee":T.paper,borderRadius:12,padding:"12px 14px",display:"grid",gap:8}}>
-                <div style={{fontFamily:T.sans,fontSize:10,letterSpacing:2,textTransform:"uppercase",color:isOver?T.clay:T.inkLight}}>Reality check</div>
-                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-                  <span style={{fontFamily:T.sans,fontSize:13,color:T.inkLight}}>After this spend</span>
-                  <span style={{fontFamily:T.sans,fontSize:15,fontWeight:600,color:isOver?T.clay:T.sage}}>
-                    {isOver?"–":""}{fmt(Math.abs(afterSpend))} {isOver?"over budget":"left this period"}
-                  </span>
-                </div>
-                {hourlyRate>0 && (
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-                    <span style={{fontFamily:T.sans,fontSize:13,color:T.inkLight}}>That's</span>
-                    <span style={{fontFamily:T.sans,fontSize:13,color:T.ink,fontWeight:500}}>{hoursEq}h of your work</span>
-                  </div>
-                )}
-                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-                  <span style={{fontFamily:T.sans,fontSize:13,color:T.inkLight}}>Days to payday</span>
-                  <span style={{fontFamily:T.sans,fontSize:13,color:T.ink,fontWeight:500}}>{daysLeft} days</span>
-                </div>
-                {bucketMatch && (
-                  <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-                    <span style={{fontFamily:T.sans,fontSize:13,color:T.inkLight}}>{bucketMatch.label} bucket</span>
-                    <span style={{fontFamily:T.sans,fontSize:13,fontWeight:500,color:bucketOver?T.clay:T.sage}}>
-                      {bucketOver?`${fmt(Math.abs(bucketAfter))} over`:`${fmt(bucketAfter)} left`}
-                    </span>
-                  </div>
-                )}
-              </div>
-            );
-          })()}
-          <Field label="Amount (€)">
-            <NumInput value={draftSpend.amount||""} onChange={v=>setDraftSpend(d=>({...d,amount:v}))} placeholder="0"/>
-          </Field>
-          <Field label="Type">
-            {/* FIX (v3): switching type also swaps the category — no more "Groceries" ghost on transfers */}
-            <Sel value={draftSpend.type} onChange={e=>{
-              const type = e.target.value;
-              setDraftSpend(d=>({...d,type,goalId:"",
-                category: type==="Transfer to Savings" ? "Savings"
-                        : type==="Investment" ? "Investments"
-                        : (spendCats.includes(d.category) ? d.category : spendCats[0]||"Other")}));
-            }}>
-              {TRANSACTION_TYPES.map(t=><option key={t}>{t}</option>)}
-            </Sel>
-          </Field>
-          {/* FIX (v5): goal is OPTIONAL — general savings/investing without a
-              named goal is normal; the Savings/Investments buckets fill from
-              transaction type regardless */}
-          {(draftSpend.type==="Transfer to Savings"||draftSpend.type==="Investment") && goals.length>0 && (
-            <Field label="Which goal? (optional)">
-              <Sel value={draftSpend.goalId} onChange={e=>setDraftSpend(d=>({...d,goalId:e.target.value}))}>
-                <option value="">No specific goal</option>
-                {goals.map(g=><option key={g.id} value={g.id}>{g.name}</option>)}
-              </Sel>
-            </Field>
-          )}
-          <Field label="Name (optional)">
-            <TextInput placeholder={draftSpend.category} value={draftSpend.name} onChange={e=>setDraftSpend(d=>({...d,name:e.target.value}))}/>
-          </Field>
-          {draftSpend.type==="Expense" && (
-            <Field label="Category">
-              <Sel value={draftSpend.category} onChange={e=>setDraftSpend(d=>({...d,category:e.target.value}))}>
-                {spendCats.map(c=><option key={c}>{c}</option>)}
-              </Sel>
-            </Field>
-          )}
-          <Field label="Date">
-            <TextInput type="date" value={draftSpend.date} onChange={e=>setDraftSpend(d=>({...d,date:e.target.value}))}/>
-          </Field>
-          <Btn variant="primary" style={{width:"100%"}} onClick={addSpend}>Save</Btn>
-        </div>
-      </Sheet>
-
-      {/* Edit Spend */}
-      <Sheet open={sheet==="editSpend"&&!!editSpend} onClose={()=>setSheet(null)} title="Edit transaction">
-        {editSpend&&(
-          <div style={{display:"grid",gap:14}}>
-            {editSpend.type&&editSpend.type!=="Expense"&&(
-              <div style={{background:T.sage+"18",borderRadius:10,padding:"10px 14px",fontFamily:T.sans,fontSize:12,color:T.inkLight}}>
-                <TypeBadge type={editSpend.type}/> — changing the amount also adjusts the linked goal.
-              </div>
-            )}
-            <Field label="Name">
-              <TextInput value={editSpend.name||""} onChange={e=>setEditSpend({...editSpend,name:e.target.value})} placeholder={editSpend.category}/>
-            </Field>
-            {(!editSpend.type||editSpend.type==="Expense")&&(
-              <Field label="Category">
-                <Sel value={editSpend.category} onChange={e=>setEditSpend({...editSpend,category:e.target.value})}>
-                  {spendCats.map(c=><option key={c}>{c}</option>)}
-                </Sel>
-              </Field>
-            )}
-            <Field label="Amount (€)"><NumInput value={editSpend.amount} onChange={v=>setEditSpend({...editSpend,amount:v})}/></Field>
-            <Field label="Date"><TextInput type="date" value={editSpend.date} onChange={e=>setEditSpend({...editSpend,date:e.target.value})}/></Field>
-            <Btn variant="primary" style={{width:"100%"}} onClick={saveSpend}>Save changes</Btn>
-            <Btn variant="danger" style={{width:"100%"}} icon="trash" onClick={()=>{deleteSpendById(editSpend.id);setEditSpend(null);setSheet(null);showToast("Deleted");}}>Delete</Btn>
-          </div>
-        )}
-      </Sheet>
-
-      {/* Add Wish */}
-      <Sheet open={sheet==="addWish"} onClose={()=>setSheet(null)} title="Add to wishlist">
-        <div style={{display:"grid",gap:14}}>
-          <Field label="Item name"><TextInput placeholder="e.g. Dyson Airwrap" value={draftWish.name} onChange={e=>setDraftWish({...draftWish,name:e.target.value})}/></Field>
-          <Field label="Price (€)"><NumInput value={draftWish.price||""} onChange={v=>setDraftWish({...draftWish,price:v})} placeholder="0"/></Field>
-          <Field label="How long have you wanted this? (days)">
-            <NumInput value={draftWish.daysWanted||""} onChange={v=>setDraftWish({...draftWish,daysWanted:v})} placeholder="0"/>
-          </Field>
-          <Field label="Category">
-            <Sel value={draftWish.category} onChange={e=>setDraftWish({...draftWish,category:e.target.value})}>
-              {spendCats.map(c=><option key={c}>{c}</option>)}
-            </Sel>
-          </Field>
-          <Btn variant="primary" style={{width:"100%"}} onClick={addWish}>Save</Btn>
-        </div>
-      </Sheet>
-
-      {/* Add Goal */}
-      <Sheet open={sheet==="addGoal"} onClose={()=>setSheet(null)} title="New savings goal">
-        <div style={{display:"grid",gap:14}}>
-          <Field label="Goal name"><TextInput placeholder="e.g. Dream holiday ✈️" value={draftGoal.name} onChange={e=>setDraftGoal({...draftGoal,name:e.target.value})}/></Field>
-          <Field label="Target amount (€)"><NumInput value={draftGoal.target||""} onChange={v=>setDraftGoal({...draftGoal,target:v})} placeholder="0"/></Field>
-          <Field label="Already saved (€)"><NumInput value={draftGoal.current||""} onChange={v=>setDraftGoal({...draftGoal,current:v})} placeholder="0"/></Field>
-          <Btn variant="primary" style={{width:"100%"}} onClick={addGoal}>Save</Btn>
-        </div>
-      </Sheet>
-
-      {/* Edit Goal */}
-      <Sheet open={sheet==="editGoal"&&!!editGoal} onClose={()=>setSheet(null)} title={editGoal?.name}>
-        {editGoal&&(
-          <div style={{display:"grid",gap:14}}>
-            <Field label="Goal name"><TextInput value={editGoal.name} onChange={e=>setEditGoal({...editGoal,name:e.target.value})}/></Field>
-            <Field label="Target (€)"><NumInput value={editGoal.target} onChange={v=>setEditGoal({...editGoal,target:v})}/></Field>
-            <Field label="Currently saved (€)"><NumInput value={editGoal.current} onChange={v=>setEditGoal({...editGoal,current:v})}/></Field>
-            <Btn variant="primary" style={{width:"100%"}} onClick={saveGoal}>Save changes</Btn>
-            <Btn variant="danger" style={{width:"100%"}} icon="trash" onClick={deleteGoal}>Delete goal</Btn>
-          </div>
-        )}
-      </Sheet>
-
-      {/* Settings */}
-      <Sheet open={sheet==="settings"} onClose={()=>{setSheet(null);setConfirmClear(false);setSettingsPage("general");setRestoreAsk(null);setRestoreError("");}} title="Settings">
-        <div style={{display:"flex",gap:4,background:T.paper,borderRadius:12,padding:4,marginBottom:20}}>
-          {[["general","General"],["spending","Spending"],["budget","Budget"]].map(([id,label])=>(
-            <button key={id} onClick={()=>setSettingsPage(id)} style={{flex:1,fontFamily:T.sans,fontSize:12,fontWeight:500,padding:"8px 4px",borderRadius:9,border:"none",cursor:"pointer",transition:"all 0.18s",
-              background:settingsPage===id?T.cream:"transparent",
-              color:settingsPage===id?T.ink:T.inkLight,
-              boxShadow:settingsPage===id?"0 1px 4px rgba(70,49,38,0.12)":"none"}}>
-              {label}
-            </button>
-          ))}
-        </div>
-
-        {settingsPage==="general" && (
-          <div style={{display:"grid",gap:14}}>
-            <Field label="Monthly income (€)"><NumInput value={monthlyPay} onChange={v=>setMonthlyPay(Math.max(0,v))}/></Field>
-            <Field label="Monthly working hours"><NumInput value={monthlyHours} onChange={v=>setMonthlyHours(Math.max(0,v))} placeholder="e.g. 160"/></Field>
-            <div style={{background:T.clay+"22",borderRadius:10,padding:"10px 14px",fontFamily:T.sans,fontSize:13,color:T.clay,border:`1px solid ${T.clay}44`}}>
-              Hourly rate: <strong>€{hourlyRate.toFixed(2)}</strong>
-              <span style={{fontSize:11,opacity:0.7}}> (calculated automatically)</span>
-            </div>
-            <Field label="Payday — day of month">
-              <NumInput value={paydayDay} min={1} onChange={v=>setPaydayDay(Math.min(28,Math.round(v)))} placeholder="e.g. 6"/>
-            </Field>
-            <div style={{background:T.paper,borderRadius:10,padding:"10px 14px",fontFamily:T.sans,fontSize:13,color:T.inkLight}}>
-              Next payday: <strong style={{color:T.ink}}>{localDate(nextPayday).toLocaleDateString("en-GB",{weekday:"short",day:"numeric",month:"long"})}</strong>
-              <div style={{fontSize:11,marginTop:3,opacity:0.7}}>Weekend → moved to previous Friday automatically</div>
-            </div>
-            <Btn variant="primary" style={{width:"100%",marginTop:4}} onClick={()=>{setSheet(null);setConfirmClear(false);setSettingsPage("general");}}>Done</Btn>
-            <div style={{marginTop:8,paddingTop:16,borderTop:`1px solid ${T.border}`}}>
-              <Label>Your data</Label>
-              <div style={{display:"grid",gap:10,marginBottom:24}}>
-                <div style={{fontFamily:T.sans,fontSize:13,lineHeight:1.5}}>
-                  Everything is stored only on this device. Last backup: <strong>{backupText}</strong>
-                </div>
-                <Btn variant="primary" onClick={backUp}>Back up now</Btn>
-                <Btn variant="outline" onClick={()=>{setRestoreError("");fileRef.current.click();}}>Restore from a backup</Btn>
-                {restoreUI}
-                {canUndo && !restoreAsk && <Btn variant="ghost" onClick={undoRestore}>Undo last restore</Btn>}
-              </div>
-              <Label>Danger zone</Label>
-              {!confirmClear?(
-                <Btn variant="danger" style={{width:"100%"}} icon="trash" onClick={()=>setConfirmClear(true)}>Clear all data</Btn>
-              ):(
-                <div style={{background:"#fff0ee",borderRadius:12,padding:16,display:"grid",gap:10}}>
-                  <div style={{fontFamily:T.sans,fontSize:13,color:T.clay,lineHeight:1.5}}>
-                    This permanently deletes everything in the app. Last backup: <strong>{backupText}</strong>.
-                  </div>
-                  <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
-                    <Btn variant="outline" style={{width:"100%"}} onClick={()=>setConfirmClear(false)}>Cancel</Btn>
-                    <Btn variant="danger" style={{width:"100%",background:T.clay,color:T.cream}} onClick={clearAllData}>Yes, clear</Btn>
-                  </div>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {settingsPage==="spending" && (
-          <div style={{display:"grid",gap:16}}>
-            <div>
-              <Label>Spending categories</Label>
-              <div style={{display:"grid",gap:6,marginBottom:12}}>
-                {spendCats.map(cat=>{
-                  const bucket = budget.find(b=>(b.cats||[]).includes(cat));
-                  const color = bucket ? bucket.color : T.border;
-                  return (
-                    <div key={cat} style={{display:"flex",alignItems:"center",gap:10,background:T.cream,borderRadius:10,padding:"8px 12px"}}>
-                      <CatEmoji cat={cat} size={18}/>
-                      <span style={{fontFamily:T.sans,fontSize:13,flex:1}}>{cat}</span>
-                      <span style={{fontFamily:T.sans,fontSize:11,color:bucket?color:T.inkLight,opacity:bucket?1:0.5}}>
-                        {bucket ? bucket.label : "unassigned"}
-                      </span>
-                      <button onClick={()=>removeSpendCat(cat)} style={{background:"none",border:"none",cursor:"pointer",padding:0,lineHeight:1,opacity:0.3,display:"flex"}}>
-                        <Icon name="close" size={14} color={T.ink}/>
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-              {/* NEW (v5): pick the budget bucket while creating the category */}
-              <div style={{display:"grid",gap:8}}>
-                <TextInput placeholder="New category…" value={newCatName} onChange={e=>setNewCatName(e.target.value)}
-                  onKeyDown={e=>{ if(e.key==="Enter") addSpendCat(); }}/>
-                <div style={{display:"flex",gap:8}}>
-                  <Sel value={newCatBucket} onChange={e=>setNewCatBucket(e.target.value)}>
-                    <option value="">No bucket (assign later)</option>
-                    {budget.filter(b=>b.kind==="spending").map(b=><option key={b.id} value={String(b.id)}>{b.label}</option>)}
-                  </Sel>
-                  <Btn variant="primary" style={{flexShrink:0,padding:"11px 18px"}} onClick={addSpendCat}>Add</Btn>
-                </div>
-              </div>
-            </div>
-            <div style={{paddingTop:8,borderTop:`1px solid ${T.border}`}}>
-              <Label style={{marginBottom:10}}>Recurring expenses</Label>
-              {recurring.length===0&&<div style={{fontFamily:T.sans,fontSize:13,color:T.inkLight,opacity:0.6,marginBottom:12}}>No recurring expenses yet</div>}
-              {recurring.map(r=>{
-                const color = getCatColor(r.category, budget);
-                return (
-                  <div key={r.id} style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:10,background:T.cream,borderRadius:10,padding:"10px 12px",borderLeft:`3px solid ${color}`}}>
-                    <div style={{display:"flex",alignItems:"center",gap:10}}>
-                      <CatEmoji cat={r.category} size={16}/>
-                      <div>
-                        <div style={{fontFamily:T.sans,fontSize:14,fontWeight:500}}>{r.name}</div>
-                        <div style={{fontFamily:T.sans,fontSize:11,color}}>
-                          {r.category} · day {r.dayOfMonth}
-                        </div>
-                      </div>
-                    </div>
-                    <div style={{display:"flex",gap:8,alignItems:"center"}}>
-                      <span style={{fontFamily:T.sans,fontSize:14,fontWeight:500,color:T.clay}}>{fmt(r.amount)}</span>
-                      <button onClick={()=>{setEditRecurr({...r});setSheet("editRecurring");}} style={{background:"none",border:"none",cursor:"pointer",padding:4,opacity:0.4}}>
-                        <Icon name="edit" size={16} color={T.ink}/>
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-              <Btn variant="primary" style={{width:"100%",marginTop:4}} icon="plus" onClick={()=>setSheet("addRecurring")}>Add recurring expense</Btn>
-            </div>
-          </div>
-        )}
-
-        {settingsPage==="budget" && (
-          <div style={{display:"grid",gap:10}}>
-            {(()=>{
-              const total = round2(budget.reduce((a,b)=>a+b.pct,0));
-              const ok = total===100;
-              return (
-                <div style={{fontFamily:T.sans,fontSize:12,color:ok?T.sage:T.clay,padding:"10px 14px",borderRadius:10,background:ok?T.sage+"18":"#fff0ee",display:"flex",justifyContent:"space-between",alignItems:"center"}}>
-                  <span>Total allocation</span>
-                  <strong>{total}% {ok?"✓":"— needs 100%"}</strong>
-                </div>
-              );
-            })()}
-            {budget.map((b,i)=>{
-              const isOpen = expandedBucket === (b.id||b.label);
-              const assignedCats = b.cats||[];
-              const otherBuckets = budget.filter((_,j)=>j!==i);
-              const ideal = monthlyPay*b.pct/100;
-              return (
-                <div key={b.id||b.label} style={{background:T.cream,borderRadius:14,overflow:"hidden",border:`1.5px solid ${isOpen?b.color:T.border}`}}>
-                  <button onClick={()=>setExpandedBucket(isOpen?null:(b.id||b.label))}
-                    style={{width:"100%",background:"none",border:"none",cursor:"pointer",padding:"12px 14px",display:"flex",alignItems:"center",gap:10,textAlign:"left"}}>
-                    <div style={{width:12,height:12,borderRadius:"50%",background:b.color,flexShrink:0}}/>
-                    <div style={{flex:1}}>
-                      <div style={{fontStyle:"italic",fontSize:15,color:T.ink}}>{b.label}</div>
-                      <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,marginTop:1}}>
-                        {b.pct}% · {fmt(ideal)}
-                        {b.kind==="savings" ? " · fills from transfers"
-                          : b.kind==="investment" ? " · fills from investments"
-                          : assignedCats.length>0
-                            ? ` · ${assignedCats.length} categor${assignedCats.length===1?"y":"ies"}`
-                            : " · no categories yet"}
-                      </div>
-                    </div>
-                    <div style={{width:48,height:4,borderRadius:100,background:T.paper,overflow:"hidden"}}>
-                      <div style={{height:"100%",width:`${Math.min(b.pct,100)}%`,background:b.color,borderRadius:100}}/>
-                    </div>
-                    <Icon name="chevron" size={16} color={T.inkLight} style={{transform:isOpen?"rotate(-90deg)":"rotate(90deg)",transition:"transform 0.2s"}}/>
-                  </button>
-                  {isOpen && (
-                    <div style={{padding:"0 14px 14px",borderTop:`1px solid ${T.border}`}}>
-                      <div style={{display:"flex",gap:10,alignItems:"center",marginBottom:14,paddingTop:12}}>
-                        <Label style={{marginBottom:0,flex:1}}>Percentage</Label>
-                        <NumInput value={b.pct} onChange={v=>setBudget(bg=>bg.map((x,j)=>j===i?{...x,pct:Math.max(0,v)}:x))} style={{width:70,flex:"none",textAlign:"center"}}/>
-                        <div style={{fontFamily:T.sans,fontSize:13,color:T.inkLight}}>%</div>
-                      </div>
-                      <Bar pct={b.pct*5} color={b.color} style={{marginBottom:14}}/>
-                      {b.kind!=="spending" ? (
-                        <div style={{fontFamily:T.sans,fontSize:12,color:T.inkLight,lineHeight:1.5}}>
-                          This bucket fills automatically from {b.kind==="savings"?'"Transfer to Savings"':'"Investment"'} transactions — no spending categories needed.
-                        </div>
-                      ):(
-                        <>
-                          <div style={{fontFamily:T.sans,fontSize:11,color:T.inkLight,marginBottom:8}}>Assign categories:</div>
-                          <div style={{display:"flex",flexWrap:"wrap",gap:6}}>
-                            {spendCats.map(cat=>{
-                              const included = assignedCats.includes(cat);
-                              const takenBy = otherBuckets.find(x=>(x.cats||[]).includes(cat));
-                              return (
-                                <button key={cat}
-                                  onClick={()=>{
-                                    if (!included && takenBy) {
-                                      setBudget(bg=>bg.map(x=>
-                                        x.id===takenBy.id ? {...x,cats:(x.cats||[]).filter(c=>c!==cat)} :
-                                        x.id===b.id      ? {...x,cats:[...(x.cats||[]),cat]} : x
-                                      ));
-                                    } else {
-                                      setBudget(bg=>bg.map((x,j)=>j===i?{...x,cats:included?assignedCats.filter(c=>c!==cat):[...assignedCats,cat]}:x));
-                                    }
-                                  }}
-                                  style={{fontFamily:T.sans,fontSize:12,padding:"7px 12px",borderRadius:100,minHeight:34,cursor:"pointer",display:"flex",alignItems:"center",gap:5,
-                                    border:`1.5px solid ${included?b.color:takenBy?takenBy.color+"66":T.border}`,
-                                    background:included?b.color+"25":takenBy?takenBy.color+"10":"transparent",
-                                    color:included?T.ink:takenBy?takenBy.color:T.inkLight}}>
-                                  <CatEmoji cat={cat} size={13}/>
-                                  <span>{cat}</span>
-                                  {takenBy&&!included&&<span style={{fontSize:9,opacity:0.6}}>({takenBy.label})</span>}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-            <Btn variant="outline" style={{width:"100%",marginTop:4}} onClick={()=>setSettingsPage("general")}>← Back to General</Btn>
-          </div>
-        )}
-      </Sheet>
-
-      {/* Add Recurring */}
-      <Sheet open={sheet==="addRecurring"} onClose={()=>{setSettingsPage("spending");setSheet("settings");}} title="New recurring expense">
-        <div style={{display:"grid",gap:14}}>
-          <Field label="Name"><TextInput placeholder="e.g. Rent, Netflix, Horse livery" value={draftRecurr.name} onChange={e=>setDraftRecurr({...draftRecurr,name:e.target.value})}/></Field>
-          <Field label="Category"><Sel value={draftRecurr.category} onChange={e=>setDraftRecurr({...draftRecurr,category:e.target.value})}>{spendCats.map(c=><option key={c}>{c}</option>)}</Sel></Field>
-          <Field label="Amount (€)"><NumInput value={draftRecurr.amount||""} onChange={v=>setDraftRecurr({...draftRecurr,amount:v})} placeholder="0"/></Field>
-          <Field label="Day of month"><NumInput value={draftRecurr.dayOfMonth} onChange={v=>setDraftRecurr({...draftRecurr,dayOfMonth:Math.min(28,Math.round(v))})} min={1} placeholder="1"/></Field>
-          <Btn variant="primary" style={{width:"100%"}} onClick={addRecurring}>Save</Btn>
-          <Btn variant="outline" style={{width:"100%"}} onClick={()=>{setSettingsPage("spending");setSheet("settings");}}>Cancel</Btn>
-        </div>
-      </Sheet>
-
-      {/* Edit Recurring */}
-      <Sheet open={sheet==="editRecurring"&&!!editRecurr} onClose={()=>{setSettingsPage("spending");setSheet("settings");}} title="Edit recurring">
-        {editRecurr&&(
-          <div style={{display:"grid",gap:14}}>
-            <Field label="Name"><TextInput value={editRecurr.name} onChange={e=>setEditRecurr({...editRecurr,name:e.target.value})}/></Field>
-            <Field label="Category"><Sel value={editRecurr.category} onChange={e=>setEditRecurr({...editRecurr,category:e.target.value})}>{spendCats.map(c=><option key={c}>{c}</option>)}</Sel></Field>
-            <Field label="Amount (€)"><NumInput value={editRecurr.amount} onChange={v=>setEditRecurr({...editRecurr,amount:v})}/></Field>
-            <Field label="Day of month"><NumInput value={editRecurr.dayOfMonth} onChange={v=>setEditRecurr({...editRecurr,dayOfMonth:Math.min(28,Math.round(v))})} min={1} /></Field>
-            <Btn variant="primary" style={{width:"100%"}} onClick={saveRecurring}>Save changes</Btn>
-            <Btn variant="danger" style={{width:"100%"}} icon="trash" onClick={deleteRecurring}>Delete</Btn>
-          </div>
-        )}
-      </Sheet>
-
-      {/* Wishlist Quiz */}
-      <Popup open={!!quizItem} onClose={()=>{setQuizItem(null);setQuizAns({});}} title="Do you really need it?">
-        {quizItem&&(
-          <div>
-            <div style={{fontFamily:T.sans,fontSize:12,color:T.inkLight,marginBottom:20}}>
-              For: <strong style={{color:T.ink}}>{quizItem.name}</strong>
-              {quizItem.quizScore!=null&&<span style={{marginLeft:8,opacity:0.5}}>(previous answers loaded)</span>}
-            </div>
-            <div style={{display:"grid",gap:16,marginBottom:20}}>
-              {QUIZ_Q.map((q,i)=>(
-                <div key={i}>
-                  <div style={{fontFamily:T.sans,fontSize:14,marginBottom:8,lineHeight:1.4}}>{q.q}</div>
-                  <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}>
-                    {["yes","no"].map(ans=>(
-                      <button key={ans} onClick={()=>setQuizAns(a=>({...a,[i]:ans}))}
-                        style={{padding:"10px 0",fontFamily:T.sans,fontSize:14,borderRadius:10,cursor:"pointer",transition:"all 0.15s",
-                          border:`1.5px solid ${quizAns[i]===ans?T.ink:T.border}`,
-                          background:quizAns[i]===ans?T.ink:"transparent",
-                          color:quizAns[i]===ans?T.cream:T.ink}}>
-                        {ans}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-            <Btn variant="primary" style={{width:"100%",opacity:Object.keys(quizAns).length<QUIZ_Q.length?0.45:1}}
-              disabled={Object.keys(quizAns).length<QUIZ_Q.length} onClick={submitQuiz}>
-              Get my verdict
-            </Btn>
-          </div>
-        )}
-      </Popup>
-
-      <Toast message={toast.message} visible={toast.visible}/>
-    </div>
-  );
+    {windows}{toastBox}
+  </div>;
 }
+
+// If a bug ever stops the app from drawing, your data is still there. Offer it as a file.
+class Safe extends React.Component {
+  state = {error:null};
+  static getDerivedStateFromError(error) { return {error}; }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return <div className="mf" style={SHELL}><style>{CSS}</style><Header title="me, first."/><Main style={{paddingTop:28,gap:16}}>
+      <H2 size={32}>Something went wrong</H2><p style={{margin:0,fontSize:17}}>Your data is still on this phone. Save a copy, then open the app again.</p>
+      <Stack><Btn onClick={()=>sendFile(`me-first-copy-${todayLocalISO()}.json`,rawCopy())}>Save a copy of my data</Btn><Btn kind="line" onClick={()=>location.reload()}>Open the app again</Btn></Stack></Main></div>;
+  }
+}
+// As a normal backup when everything is readable, otherwise exactly as stored
+function rawCopy() {
+  const {data,bad,blocked} = readAll();
+  const whole = !blocked && !bad.length && Object.keys(KEYS).every(k=>k in data);
+  return JSON.stringify(whole ? {app:"me-first",format:1,date:todayLocalISO(),data} : readRaw(), null, 2);
+}
+export default function MeFirst() { return <Safe><App/></Safe>; }
