@@ -257,6 +257,18 @@ function wishRating(w, today) {
   const score = Math.min(days/WAIT_DAYS,1)*50 + (quiz??3)*5;
   return {days, quiz, ok: score > 74.999};
 }
+// This week's share of the money left until payday. Weeks run Monday to Sunday and
+// are cut off at payday, so a short week gets a share for the days it has.
+// Money moved to savings makes the share smaller; it doesn't count as spent.
+function weekMoney(items, free, period, today) {
+  const monday = addDays(today, -((localDate(today).getDay()+6)%7)), next = addDays(monday,7);
+  const start = monday>period.start ? monday : period.start, end = next<period.end ? next : period.end;
+  const exp = items.filter(isExpense), inWeek = x => x.date>=start && x.date<end;
+  const pool = round2(free - sumAmt(items.filter(x=>!isExpense(x))) - sumAmt(exp.filter(x=>!inWeek(x))));
+  const days = daysFrom(start,end), spent = sumAmt(exp.filter(inWeek));
+  const plan = round2(Math.max(0,pool)*days/daysFrom(start,period.end)), left = round2(plan-spent);
+  return {start, end, days, spent, plan, left, perDay:Math.floor(Math.max(0,left)/daysFrom(today,end)*100+1e-6)/100, first:start===period.start, last:end===period.end};
+}
 const goalPct = g => g.target>0 ? (g.current>=g.target ? 100 : Math.min(99, Math.max(0, Math.round(g.current/g.target*100)))) : 0;
 
 // ─── Icons ────────────────────────────────────────────────────────────────────
@@ -415,7 +427,7 @@ function AddWin({a,w,...s}) {
       rows.push([(sav?"Savings":"Investments")+" this period", plan?`${fmt(moved)} of ${fmt(plan)}`:fmt(moved)]);
     }
     rows.push(["Available to spend",over(left),color(left)]);
-    if (a.available>0 && left>0) rows.push(["Until payday",`${a.perDay(left)} a day, was ${a.perDay(a.available)}`]);
+    if (a.available>0) { const wk = a.weekWith({type:f.type,category:f.cat,amount:amt,date:f.date}).left; rows.push(["This week", wk<0?`${fmtBig(-wk)} over`:a.week.left>0?`${fmtBig(wk)} left, was ${fmtBig(a.week.left)}`:`${fmtBig(wk)} left`, color(wk)]); }
   }
   const save = () => {
     if (!amt) { setErr(parseNum(f.amount)>=10000000?"That amount is too big.":"Type an amount first."); return; }
@@ -426,7 +438,7 @@ function AddWin({a,w,...s}) {
     <div aria-live="polite" style={{flex:1,...COL(10),justifyContent:"center",textAlign:"center"}}>
       {a.saveFailed ? <><H2 size={38} style={{color:C.red}}>Not saved</H2><p style={{margin:0,fontSize:17}}>Your phone couldn’t store this. Back up now, before you close the app.</p><Btn onClick={a.backUp}>Back up now</Btn></> :
       <><span style={{alignSelf:"center",color:C.green}}><Icon name="tick" size={44}/></span><H2 size={38}>Saved.</H2>
-        <p style={{margin:0,fontSize:17,textWrap:"balance"}}>{a.available<0 ? `That’s ${fmt(-a.available)} more than you have until payday.` : `You have ${fmt(a.available)} until payday, ${a.perDay(a.available)} a day.`}</p></>}
+        <p style={{margin:0,fontSize:17,textWrap:"balance"}}>{a.available<0 ? `That’s ${fmt(-a.available)} more than you have until payday.` : `You have ${fmt(a.available)} until payday, ${a.week.left<=0?"and nothing left for this week":a.week.last?"and it’s the last week":`${fmtBig(a.week.left)} of it this week`}.`}</p></>}
     </div>
     <Btn onClick={s.onClose}>Done</Btn>
     <Btn kind="text" onClick={()=>{setF(x=>({...x,amount:"",name:"",goal:null,type:"Expense",date:a.today}));setWish(null);setDone(false);}}>Add another</Btn>
@@ -473,13 +485,25 @@ function EditWin({a,w,...s}) {
   </Sheet>;
 }
 
-const AllWin = ({a,w,...s}) => { const p=a.period(w.day), items=a.itemsIn(p); return <Sheet {...s} title={p.label}>
-  <div style={{...ROW,alignItems:"baseline"}}><Big color={C.plum}>{fmt(sumAmt(items.filter(isExpense)))}</Big><span style={{color:C.grey}}>{plural(items.filter(isExpense).length,"expense","expenses")}</span></div>
-  <TxList a={a} items={items}/>
-</Sheet>; };
-const TxList = ({a,items,inline}) => <div>{items.length===0 ? <Note>Nothing here yet.</Note> : items.map((x,i)=>
+// A category and money moved to savings can share a name, so they get different keys
+const groupOf = x => isExpense(x) ? "c:"+x.category : x.type;
+function AllWin({a,w,...s}) {
+  const [pick,setPick] = useState(w.group||"");
+  const p = a.period(w.day), all = a.itemsIn(p), groups = {};
+  all.forEach(x=>{ const k=groupOf(x); groups[k]=round2((groups[k]||0)+x.amount); });
+  const keys = Object.keys(groups).sort((x,y)=>(y.startsWith("c:")-x.startsWith("c:"))||groups[y]-groups[x]);
+  const on = groups[pick]===undefined ? "" : pick; // the last one in a category may just have been deleted or moved
+  const items = on ? all.filter(x=>groupOf(x)===on) : all, counted = on ? items : items.filter(isExpense);
+  const moved = on===TRANSFER||on===INVEST, name = k => k===TRANSFER?"To savings":k===INVEST?"Invested":k.slice(2);
+  return <Sheet {...s} title={p.label}>
+    <div style={{...ROW,alignItems:"baseline"}} aria-live="polite"><Big color={moved?C.green:C.plum}>{fmt(sumAmt(counted))}</Big><span style={{color:C.grey,flex:"none"}}>{moved?plural(counted.length,"entry","entries"):plural(counted.length,"expense","expenses")}</span></div>
+    {(keys.length>1||on) && <Chips label="Show">{[["","All"],...keys.map(k=>[k,name(k)])].map(([k,n])=><Chip key={k} on={on===k} onClick={()=>setPick(k)}>{n}</Chip>)}</Chips>}
+    <TxList a={a} items={items} short={!!on}/>
+  </Sheet>;
+}
+const TxList = ({a,items,inline,short}) => <div>{items.length===0 ? <Note>Nothing here yet.</Note> : items.map((x,i)=>
   <Row key={x.id} title={x.name} inline={inline} last={i===items.length-1} value={fmt(x.amount)} onClick={()=>a.open("edit",{id:x.id})}
-    sub={inline ? relDay(x.date,a.today)+(isExpense(x)?"":x.type===TRANSFER?", savings":", invested") : `${x.category}, ${relDay(x.date,a.today)}`}/>)}</div>;
+    sub={inline ? relDay(x.date,a.today)+(isExpense(x)?"":x.type===TRANSFER?", savings":", invested") : short ? relDay(x.date,a.today) : `${x.category}, ${relDay(x.date,a.today)}`}/>)}</div>;
 
 const BillsWin = ({a,w,...s}) => <Sheet {...s} title="Bills">
   <div style={{...ROW,alignItems:"baseline"}}><Big>{fmt(sumAmt(a.bills))}</Big><span style={{color:C.grey}}>every month</span></div>
@@ -700,6 +724,22 @@ const GoalLine = ({g}) => <>
 const Step = ({done,title,sub,onClick}) => <button type="button" onClick={onClick} style={{width:"100%",borderTop:`1px solid ${C.line}`,minHeight:70,display:"flex",alignItems:"center",gap:14,textAlign:"left"}}>
   <Tick on={done}/><span style={{flex:1}}><span style={{display:"block",fontWeight:500}}>{title}</span><span style={{display:"block",fontSize:14,color:C.grey}}>{sub}</span></span><span style={{color:C.green}}><Icon name="right" w={1.8}/></span></button>;
 
+function WeekCard({a}) {
+  const w = a.week, none = a.available<=0, over = none || w.left<0, color = over?C.red:C.green;
+  const left = over?"€0":fmtBig(w.left), day = over?"€0":fmtBig(w.perDay), size = Math.min(fit(left,46,165),fit(day,46,120));
+  const line = none ? <>Nothing left until payday. You start fresh on {dayLong(a.now.end).replace(" ","\u00a0")}.</>
+    : w.left<0 ? `${fmt(-w.left)} more than this week’s ${fmtBig(w.plan)}. The weeks after this get smaller.`
+    : w.last ? `${fmt(w.spent)} of ${fmtBig(w.plan)} spent. Payday is on ${dayLong(a.now.end)}.`
+    : w.first && w.days<7 && w.spent===0 ? `Only ${plural(w.days,"day","days")} until Monday, so it’s a smaller amount.`
+    : `${fmt(w.spent)} of ${fmtBig(w.plan)} spent. New week on Monday.`;
+  const num = {...SERIF,fontSize:size,lineHeight:1.05,color,whiteSpace:"nowrap"}, small = {fontSize:15,color:C.grey};
+  return <Card style={{padding:"18px 20px"}}>
+    <div style={{display:"grid",gridTemplateColumns:"minmax(0,1.25fr) minmax(0,1fr)"}}><div><div style={small}>Left this week</div><div style={num}>{left}</div></div>
+      <div style={{borderLeft:`1px solid ${C.stoneLine}`,paddingLeft:18}}><div style={small}>A day</div><div style={num}>{day}</div></div></div>
+    <div style={{margin:"12px 0 9px"}}><Bar pct={over?100:w.plan>0?w.spent/w.plan*100:0} color={over?C.red:C.plum} label={over?"This week’s money is spent":`${fmt(w.spent)} of ${fmtBig(w.plan)} spent this week`}/></div>
+    <div style={{fontSize:15}}>{line}</div></Card>;
+}
+
 function HomePage({a}) {
   const v = a.available, over = v<0, hero = fmtBig(v), unpaid = a.dueBills.filter(b=>!b.paid), next = unpaid[0];
   const steps = [
@@ -718,9 +758,10 @@ function HomePage({a}) {
     <section style={GREEN_CARD}><div style={{...ROW,gap:14}}>
       <div style={{minWidth:0}}><div style={{color:C.onGreen}}>Available to spend</div>
         <div style={{...SERIF,fontSize:fit(hero,76,166,hero.length<5?0.54:0.47),lineHeight:1,marginTop:2,whiteSpace:"nowrap"}}>{hero}</div>
-        <div style={{fontWeight:500,marginTop:10}}>{over?"More than you have":a.pay>0?`${a.perDay(v)} a day`:"Add your salary to begin"}</div>
-        <div style={{fontSize:14,color:C.onGreen}}>{plural(a.daysLeft,"day","days")} to payday</div></div>
+        <div style={{fontWeight:500,marginTop:10}}>{plural(a.daysLeft,"day","days")} to payday</div>
+        {(over||!(a.pay>0))&&<div style={{fontSize:14,color:C.onGreen}}>{over?"More than you have":"Add your salary to begin"}</div>}</div>
       <PeriodDots start={a.now.start} end={a.now.end} today={a.today}/></div></section>
+    {a.pay>0 && <WeekCard a={a}/>}
     {a.bills.length>0 && <button type="button" onClick={()=>a.goTo("spending","bills")} style={{width:"100%",borderTop:`1px solid ${C.line}`,borderBottom:`1px solid ${C.line}`,minHeight:64,...ROW,textAlign:"left"}}>
       <span style={{minWidth:0,overflowWrap:"anywhere"}}><span style={{display:"block",fontWeight:500}}>{next?`${fmt(sumAmt(unpaid))} set aside for bills`:"All bills are paid"}</span><span style={{display:"block",fontSize:14,color:C.grey}}>{next?(next.due<a.today?`${next.name} was due ${dayLong(next.due)}`:`Next is ${next.name}, ${next.due===a.today?"today":dayLong(next.due)}`):`${fmt(sumAmt(a.bills))} this pay period`}</span></span>
       <span style={{color:C.green}}><Icon name="right" w={1.8}/></span></button>}
@@ -754,8 +795,8 @@ function SpendingPage({a}) {
       <div style={{textAlign:"center",marginTop:18}}><Big size={fit(fmt(spent),72,330)} color={C.plum}>{fmt(spent)}</Big>
         <div style={{color:C.grey}}>{!now?"spent in this pay period":v<0?<>spent, <span style={{color:C.red,fontWeight:500}}>{fmt(-v)} more than you have</span></>:`spent, and ${fmt(v)} still available`}</div></div></section>
     {list.length>0 && <Card style={{padding:"18px 20px 20px",...COL(14)}}><h2 style={{margin:0,fontSize:17,fontWeight:500}}>Where it went</h2>
-      {list.map(([c,n])=><div key={c}><div style={{...ROW,marginBottom:6}}><span style={{minWidth:0,overflowWrap:"anywhere"}}>{c}</span><span style={{flex:"none"}}><span style={{fontWeight:500}}>{fmt(n)}</span> <span style={{fontSize:14,color:C.grey}}>{Math.round(n/spent*100)}%</span></span></div>
-        <Bar pct={n/top*100} label={`${c}, ${Math.round(n/spent*100)}% of spending`}/></div>)}</Card>}
+      {list.map(([c,n])=><button type="button" key={c} onClick={()=>a.open("all",{day:p.start,group:"c:"+c})} style={{display:"block",width:"100%",minHeight:44,textAlign:"left"}}><div style={{...ROW,marginBottom:6}}><span style={{minWidth:0,overflowWrap:"anywhere",textDecoration:"underline",textDecorationThickness:1,textDecorationColor:"#B9A38F",textUnderlineOffset:5}}>{c}</span><span style={{flex:"none"}}><span style={{fontWeight:500}}>{fmt(n)}</span> <span style={{fontSize:14,color:C.grey}}>{Math.round(n/spent*100)}%</span></span></div>
+        <Bar pct={n/top*100} label={`${c}, ${Math.round(n/spent*100)}% of spending`}/></button>)}</Card>}
     {(saved>0||inv>0||(!now&&paid.length>0)) && <section><H2 style={{marginBottom:10}}>{now?"Paid to yourself":"Also paid"}</H2><div>
       {!now&&paid.length>0&&<Row title="Bills" sub={plural(paid.length,"bill","bills")+" ticked as paid"} value={fmt(sumAmt(paid))} last={!saved&&!inv}/>}
       {saved>0&&<Row title="Moved to savings" value={fmt(saved)} last={!inv}/>}{inv>0&&<Row title="Invested" value={fmt(inv)} last/>}</div></section>}
@@ -772,8 +813,9 @@ function BudgetPage({a}) {
   const left = round2(a.pay-a.budget.reduce((x,b)=>x+bucketEuros(b,a.pay),0)), near=Math.abs(left)<1;
   const loose = a.cats.filter(c=>!a.budget.some(b=>b.cats.includes(c))), looseSpent = sumAmt(a.nowItems.filter(x=>isExpense(x)&&!a.budget.some(b=>b.cats.includes(x.category))));
   return <>
-    <section style={{display:"grid",gridTemplateColumns:"minmax(0,1fr) minmax(0,1fr)",gap:16}}><div><div style={{fontSize:15,color:C.grey}}>Salary</div><Big size={fit(fmt(a.pay),46,165)}>{fmt(a.pay)}</Big></div>
-      <div style={{borderLeft:`1px solid ${C.line}`,paddingLeft:18}}><div style={{fontSize:15,color:C.grey}}>{left<=-1?"Planned too much":"Left to plan"}</div><Big size={fit(fmt(Math.round(Math.abs(left))),46,150)} color={left<=-1?C.red:C.green}>{near?"€0":fmt(Math.round(Math.abs(left)))}</Big></div></section>
+    <section style={{...ROW,alignItems:"baseline"}}><span style={{fontSize:17,color:C.grey}}>Salary</span><Big size={fit(fmt(a.pay),46,250)}>{fmt(a.pay)}</Big></section>
+    {!near && <button type="button" onClick={()=>a.open("budget")} style={{width:"100%",boxSizing:"border-box",background:C.stone,borderRadius:24,padding:"12px 16px 12px 20px",minHeight:64,...ROW,textAlign:"left"}}>
+      <span style={{minWidth:0}}><span style={{display:"block",fontWeight:500,color:left<0?C.red:C.text}}>{left<0?`${fmt(Math.round(-left))} more than your salary`:`${fmt(Math.round(left))} left to plan`}</span><span style={{display:"block",fontSize:14,color:C.grey}}>{left<0?"Make a bucket smaller":"Give it to a bucket"}</span></span><span style={{color:C.green}}><Icon name="right" w={1.8}/></span></button>}
     <section>{a.budget.map(b=>{ const plan=bucketEuros(b,a.pay), used=bucketUsed(b,a.nowItems,a.bills), rest=round2(plan-used), spend=b.kind==="spending", over=spend&&rest<0;
       return <div key={b.id} style={{borderTop:`1px solid ${C.line}`,padding:"14px 0 16px"}}><div style={{...ROW,alignItems:"baseline"}}><span style={{...SERIF,fontStyle:"italic",fontSize:25,lineHeight:1.1,minWidth:0,overflowWrap:"anywhere"}}>{b.label}</span><span style={{flex:"none"}}><span style={{fontSize:18,fontWeight:500}}>{fmt(Math.round(plan))}</span> <span style={{fontSize:14,color:C.grey}}>{Math.round(bucketPct(b,a.pay))}%</span></span></div>
         <div style={{margin:"9px 0 7px"}}><Bar pct={plan>0?used/plan*100:used>0?100:0} color={over?C.red:spend?C.plum:C.green} label={`${b.label}, ${fmt(used)} of ${fmt(plan)} used`}/></div>
@@ -993,6 +1035,7 @@ function App() {
   const daysLeft = Math.max(1,daysFrom(today,now.end));
   const free      = round2(pay-sumAmt(bills));             // salary after bills
   const available = round2(free-sumAmt(nowItems));         // minus spending, savings and investments
+  const week      = weekMoney(nowItems, free, now, today);
   const rate = workHours>0 ? pay/workHours : 0;
   const backupAge = lastBackup ? Math.max(0,daysFrom(lastBackup,today)) : null;
 
@@ -1001,8 +1044,8 @@ function App() {
 
   const a = {
     pay,setPay,workHours,setWorkHours,paydayDay,setPaydayDay,cats,goals,wishlist,spending,bills,budget,setBudget,
-    today,period,now,itemsIn,nowItems,nowSpent:sumAmt(nowItems.filter(isExpense)),daysLeft,free,available,rate,saveFailed,
-    perDay:n=>fmt(Math.trunc(n/daysLeft)), hours:n=>{ const h=Math.round(n/rate*10)/10; return h===1?"1 hour":`${h<0.1?"under 0.1":h.toLocaleString("en")} hours`; },
+    today,period,now,itemsIn,nowItems,nowSpent:sumAmt(nowItems.filter(isExpense)),daysLeft,free,available,week,weekWith:x=>weekMoney([...nowItems,x],free,now,today),rate,saveFailed,
+    hours:n=>{ const h=Math.round(n/rate*10)/10; return h===1?"1 hour":`${h<0.1?"under 0.1":h.toLocaleString("en")} hours`; },
     hasData:spending.length+goals.length+wishlist.length+bills.length>0, oldest:spending.reduce((m,x)=>isDate(x.date)&&(!m||x.date<m)?x.date:m,null),
     dueBills:bills.map(b=>({...b,due:billDue(b,now,paydayDay),paid:isObj(b.paid)&&b.paid[now.key]||null})).sort((x,y)=>!!x.paid-!!y.paid||(x.due<y.due?-1:x.due>y.due?1:0)),
     lastBackup,backupAge,backupText:backupAge===null?"never":backupAge===0?"today":backupAge===1?"yesterday":dayLong(lastBackup),
