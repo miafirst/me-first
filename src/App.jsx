@@ -200,7 +200,11 @@ function billDue(bill, period, paydayDay) {
 // ─── Reading older data ───────────────────────────────────────────────────────
 // Fills in what newer versions need, without changing what is already there.
 const TRANSFER = "Transfer to Savings", INVEST = "Investment";
-const isExpense = x => x.type!==TRANSFER && x.type!==INVEST;
+const BILL = "Bill"; // a ticked bill, when it is listed together with expenses
+const isExpense = x => x.type!==TRANSFER && x.type!==INVEST && x.type!==BILL;
+// What was paid for a bill in one pay period, or null. The amount belongs to that
+// period, so changing the usual amount later never changes the past.
+const paidFor = (b,key) => isObj(b.paid) && isDate(b.paid[key]) ? {date:b.paid[key], amount:isObj(b.paidAmount)&&isNum(b.paidAmount[key]) ? Math.max(0,b.paidAmount[key]) : b.amount} : null;
 const text = v => typeof v==="string" ? v : v==null ? "" : String(v);
 let lastId = 0;
 const newId = () => (lastId = Math.max(Date.now(), lastId+1));
@@ -221,7 +225,13 @@ function upgrade(d, asOf) {
     return {...s, category, name:text(s.name)||category};
   });
   if (d.goals)     out.goals     = tidyList(d.goals,     g => ({...g, name:text(g.name)||"Goal"}));
-  if (d.recurring) out.recurring = tidyList(d.recurring, r => ({...r, name:text(r.name)||"Bill", category:text(r.category)||"Other"}));
+  if (d.recurring) out.recurring = tidyList(d.recurring, r => {
+    const b = {...r, name:text(r.name)||"Bill", category:text(r.category)||"Other"};
+    if (r.paid!==undefined && !isObj(r.paid)) delete b.paid;
+    // Ticks from before amounts were remembered: keep what the bill costs now
+    if (isObj(r.paid) && Object.keys(r.paid).length) b.paidAmount = Object.fromEntries(Object.keys(r.paid).map(k=>[k, isObj(r.paidAmount)&&isNum(r.paidAmount[k]) ? r.paidAmount[k] : r.amount]));
+    return b;
+  });
   if (d.budget)    out.budget    = tidyList(d.budget,    b => ({...b, label:text(b.label)||"Bucket", cats:Array.isArray(b.cats)?b.cats.filter(c=>typeof c==="string"):[],
       kind:b.kind || (b.label==="Savings"?"savings":b.label==="Investments"?"investment":"spending")}));
   // Wishes used to hold a number of days that never moved. Now they hold the date
@@ -419,7 +429,7 @@ function AddWin({a,w,...s}) {
   else {
     if (exp) {
       const b = a.budget.find(x=>x.kind==="spending"&&x.cats.includes(f.cat));
-      const bl = b ? round2(bucketEuros(b,a.pay)-bucketUsed(b,a.nowItems,a.bills)-amt) : 0;
+      const bl = b ? round2(bucketEuros(b,a.pay)-bucketUsed(b,a.nowItems,a.billsNow)-amt) : 0;
       rows.push(b ? [b.label, bl<0?fmt(-bl)+" over":fmt(bl)+" left", color(bl)] : [f.cat,"not in a bucket yet"]);
     } else {
       const bs = a.budget.filter(x=>x.kind===(sav?"savings":"investment")), plan = sumAmt(bs.map(x=>({amount:bucketEuros(x,a.pay)})));
@@ -489,44 +499,65 @@ function EditWin({a,w,...s}) {
 const groupOf = x => isExpense(x) ? "c:"+x.category : x.type;
 function AllWin({a,w,...s}) {
   const [pick,setPick] = useState(w.group||"");
-  const p = a.period(w.day), all = a.itemsIn(p), groups = {};
+  const p = a.period(w.day), all = a.entriesIn(p), groups = {}, own = k => k===TRANSFER||k===INVEST;
   all.forEach(x=>{ const k=groupOf(x); groups[k]=round2((groups[k]||0)+x.amount); });
-  const keys = Object.keys(groups).sort((x,y)=>(y.startsWith("c:")-x.startsWith("c:"))||groups[y]-groups[x]);
+  const keys = Object.keys(groups).sort((x,y)=>(own(x)-own(y))||groups[y]-groups[x]);
   const on = groups[pick]===undefined ? "" : pick; // the last one in a category may just have been deleted or moved
-  const items = on ? all.filter(x=>groupOf(x)===on) : all, counted = on ? items : items.filter(isExpense);
-  const moved = on===TRANSFER||on===INVEST, name = k => k===TRANSFER?"To savings":k===INVEST?"Invested":k.slice(2);
+  const items = on ? all.filter(x=>groupOf(x)===on) : all, counted = on ? items : items.filter(x=>!own(x.type));
+  const moved = own(on), bills = counted.some(x=>x.type===BILL), name = k => k===BILL?"Bills":k===TRANSFER?"To savings":k===INVEST?"Invested":k.slice(2);
   return <Sheet {...s} title={p.label}>
-    <div style={{...ROW,alignItems:"baseline"}} aria-live="polite"><Big color={moved?C.green:C.plum}>{fmt(sumAmt(counted))}</Big><span style={{color:C.grey,flex:"none"}}>{moved?plural(counted.length,"entry","entries"):plural(counted.length,"expense","expenses")}</span></div>
+    <div style={{...ROW,alignItems:"baseline"}} aria-live="polite"><Big color={moved?C.green:C.plum}>{fmt(sumAmt(counted))}</Big><span style={{color:C.grey,flex:"none"}}>{moved?plural(counted.length,"entry","entries"):on===BILL?plural(counted.length,"bill","bills"):bills?plural(counted.length,"payment","payments"):plural(counted.length,"expense","expenses")}</span></div>
     {(keys.length>1||on) && <Chips label="Show">{[["","All"],...keys.map(k=>[k,name(k)])].map(([k,n])=><Chip key={k} on={on===k} onClick={()=>setPick(k)}>{n}</Chip>)}</Chips>}
     <TxList a={a} items={items} short={!!on}/>
   </Sheet>;
 }
 const TxList = ({a,items,inline,short}) => <div>{items.length===0 ? <Note>Nothing here yet.</Note> : items.map((x,i)=>
-  <Row key={x.id} title={x.name} inline={inline} last={i===items.length-1} value={fmt(x.amount)} onClick={()=>a.open("edit",{id:x.id})}
-    sub={inline ? relDay(x.date,a.today)+(isExpense(x)?"":x.type===TRANSFER?", savings":", invested") : short ? relDay(x.date,a.today) : `${x.category}, ${relDay(x.date,a.today)}`}/>)}</div>;
+  <Row key={x.id} title={x.name} inline={inline} last={i===items.length-1} value={fmt(x.amount)} onClick={()=>x.type===BILL?a.open("pay",{id:x.billId,key0:x.key}):a.open("edit",{id:x.id})}
+    sub={inline ? relDay(x.date,a.today)+(isExpense(x)?"":x.type===TRANSFER?", savings":", invested") : short ? relDay(x.date,a.today) : `${x.type===BILL?"Bill":x.category}, ${relDay(x.date,a.today)}`}/>)}</div>;
 
 const BillsWin = ({a,w,...s}) => <Sheet {...s} title="Bills">
   <div style={{...ROW,alignItems:"baseline"}}><Big>{fmt(sumAmt(a.bills))}</Big><span style={{color:C.grey}}>every month</span></div>
-  {a.bills.length>0 && <div>{a.bills.map((r,i)=><Row key={r.id} title={r.name} sub={`${nth(Math.round(r.dayOfMonth)||1)}, ${r.category}`} value={fmt(r.amount)} last={i===a.bills.length-1} onClick={()=>a.open("bill",{id:r.id})}/>)}</div>}
+  {a.bills.length>0 && <div>{a.bills.map((r,i)=><Row key={r.id} title={r.name} sub={`${nth(Math.round(r.dayOfMonth)||1)}, ${r.category}${r.varies?", changes":""}`} value={(r.varies?"about ":"")+fmt(r.amount)} last={i===a.bills.length-1} onClick={()=>a.open("bill",{id:r.id})}/>)}</div>}
   <Note>This comes off your salary first, so “available to spend” is always yours.</Note>
   <Push/><Btn onClick={()=>a.open("bill",{})}><Icon name="plus" size={18} w={2}/>Add a bill</Btn>
 </Sheet>;
 
+// Ticking a bill: what did it cost this time?
+function PayWin({a,w,...s}) {
+  const bill = a.allBills.find(b=>b.id===w.id), was = bill && paidFor(bill,w.key0);
+  const [t,setT] = useState(()=>!bill||(bill.varies&&!was)?"":numText(was?was.amount:bill.amount)), [err,setErr] = useState("");
+  if (!bill) return null;
+  const n = round2(parseNum(t)), ok = parseNum(t)>=0 && n<10000000, now = w.key0===a.now.key, more = ok ? round2(n-bill.amount) : 0;
+  const save = () => { if (!ok) return setErr("Type what you paid."); a.payBill(bill,w.key0,n); s.onClose(); a.say(was?"Saved":"Marked as paid"); };
+  // Full height with the buttons near the top, so the keyboard doesn't cover them
+  return <Sheet {...s} title={bill.name}>
+    <MoneyField label={now?"What did you pay this time? €":"What did you pay then? €"} value={t} placeholder={bill.varies?`About ${numText(bill.amount)}`:"0"} onChange={v=>{setErr("");setT(v);}}/>
+    <Note color={C.text}>{!ok ? `You usually pay about ${fmt(bill.amount)}.` : more===0 ? "Same as usual." : `${fmt(Math.abs(more))} ${more>0?"more":"less"} than usual${now?`, so you have ${more>0?"less":"more"} to spend`:""}.`}</Note>
+    <Note>Only for this pay period.{!bill.ended&&` The usual amount stays ${fmt(bill.amount)}.`}</Note>
+    <Problem>{err}</Problem>
+    <Stack><Btn onClick={save}>{was?"Save":"Mark as paid"}</Btn>{was&&<Btn kind="line" onClick={()=>{a.unpayBill(bill,w.key0);s.onClose();}}>Not paid yet</Btn>}</Stack>
+  </Sheet>;
+}
+
 function BillWin({a,w,...s}) {
   const bill = w.id!=null ? a.bills.find(r=>r.id===w.id) : null;
-  const [f,setF] = useState(()=>bill?{name:bill.name,amount:toText(bill.amount),day:String(bill.dayOfMonth),cat:bill.category}:{name:"",amount:"",day:"",cat:a.cats.includes("Home")?"Home":a.cats[0]||"Other"}), [err,setErr] = useState("");
+  const [f,setF] = useState(()=>bill?{name:bill.name,amount:toText(bill.amount),day:String(bill.dayOfMonth),cat:bill.category,varies:!!bill.varies}:{name:"",amount:"",day:"",varies:false,cat:a.cats.includes("Home")?"Home":a.cats[0]||"Other"}), [err,setErr] = useState("");
   const set = o => { setErr(""); setF(x=>({...x,...o})); };
   const save = () => { const amount=money(f.amount), day=parseInt(f.day,10);
     if (!f.name.trim()) return setErr("Give the bill a name."); if (!amount) return setErr("Type an amount above zero."); if (!(day>=1&&day<=31)) return setErr("Type a day from 1 to 31.");
-    a.saveBill(bill,{name:f.name.trim(),amount,dayOfMonth:Math.min(28,day),category:f.cat}); s.onClose(); };
+    a.saveBill(bill,{name:f.name.trim(),amount,dayOfMonth:Math.min(28,day),category:f.cat,varies:f.varies}); s.onClose(); };
   return <Sheet {...s} title={bill?"Change bill":"New bill"}>
     <TextField label="Name" placeholder="Rent, phone, Netflix" value={f.name} onChange={v=>set({name:v})}/>
-    <Two><MoneyField label="Amount, €" value={f.amount} onChange={v=>set({amount:v})}/><WholeField label="Day of the month" placeholder="1" value={f.day} onChange={v=>set({day:v})}/></Two>
+    <div><div style={{fontSize:14,color:C.grey,marginBottom:5}}>Is it the same every month?</div>
+      <div role="group" aria-label="Is it the same every month?" style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:8}}><Chip on={!f.varies} onClick={()=>set({varies:false})}>Always the same</Chip><Chip on={f.varies} onClick={()=>set({varies:true})}>It changes</Chip></div>
+      <div style={{fontSize:14,color:C.grey,marginTop:7}}>{f.varies?"The app asks what you paid when you tick it. Until then, it sets aside the amount below.":"One tap marks it as paid."}</div></div>
+    <Two><MoneyField label={f.varies?"About how much, €":"Amount, €"} value={f.amount} onChange={v=>set({amount:v})}/><WholeField label="Day of the month" placeholder="1" value={f.day} onChange={v=>set({day:v})}/></Two>
     <SelectField label="Category" value={f.cat} onChange={v=>set({cat:v})} options={a.cats}/>
     <Note>Days 29 to 31 count as the 28th, so no month is skipped.</Note>
+    {bill && paidFor(bill,a.now.key) && <Note>You’ve already ticked this bill for this pay period. {f.varies?"To change that payment, tap the bill in Spending.":"To change that payment, open See all in Spending and tap the bill there."}</Note>}
     <Push/><Problem>{err}</Problem>
     <Stack><Btn onClick={save}>{bill?"Save changes":"Save bill"}</Btn>
-      {bill && <Btn kind="red" onClick={()=>a.open("ask",{title:"Delete this bill?",yes:"Delete",text:`${bill.name}, ${fmt(bill.amount)} a month. You’ll have that much more to spend, so only delete it if you’ve stopped paying it.`,onYes:()=>{a.deleteBill(bill);a.close(2);a.say("Bill deleted");}})}>Delete bill</Btn>}</Stack>
+      {bill && <Btn kind="red" onClick={()=>a.open("ask",{title:"Delete this bill?",yes:"Delete",text:`${bill.name}, ${fmt(bill.amount)} a month. Only delete it if you’ve stopped paying it. ${isObj(bill.paid)&&Object.keys(bill.paid).length?"What you’ve already paid stays in your spending.":"You’ll have that much more to spend."}`,onYes:()=>{a.deleteBill(bill);a.close(2);a.say("Bill deleted");}})}>Delete bill</Btn>}</Stack>
   </Sheet>;
 }
 
@@ -673,7 +704,7 @@ function CategoriesWin({a,w,...s}) {
       {err&&<Problem>{err}</Problem>}<Btn onClick={add}>Add category</Btn></Card>
   </Sheet>;
 }
-const WINDOWS = {ask:Ask,add:AddWin,edit:EditWin,all:AllWin,bills:BillsWin,bill:BillWin,budget:BudgetWin,bucket:BucketWin,goal:GoalWin,wish:WishWin,quiz:QuizWin,settings:SettingsWin,categories:CategoriesWin};
+const WINDOWS = {ask:Ask,add:AddWin,edit:EditWin,all:AllWin,bills:BillsWin,bill:BillWin,pay:PayWin,budget:BudgetWin,bucket:BucketWin,goal:GoalWin,wish:WishWin,quiz:QuizWin,settings:SettingsWin,categories:CategoriesWin};
 
 // ─── Pages ────────────────────────────────────────────────────────────────────
 const GREEN_CARD = {background:C.green,color:C.ivory,borderRadius:26,padding:"22px 24px 20px"};
@@ -741,7 +772,7 @@ function WeekCard({a}) {
 }
 
 function HomePage({a}) {
-  const v = a.available, over = v<0, hero = fmtBig(v), unpaid = a.dueBills.filter(b=>!b.paid), next = unpaid[0];
+  const v = a.available, over = v<0, hero = fmtBig(v), unpaid = a.billsNow.filter(b=>!b.paid), next = unpaid[0];
   const steps = [
     {done:a.pay>0, title:"Salary and payday", sub:a.pay>0?`${fmt(a.pay)} on the ${nth(a.paydayDay)}`:"What comes in, and when", go:()=>a.open("settings")},
     {done:a.bills.length>0, title:"Your bills", sub:"Rent, phone, subscriptions", go:()=>a.open("bill",{})},
@@ -762,14 +793,15 @@ function HomePage({a}) {
         {(over||!(a.pay>0))&&<div style={{fontSize:14,color:C.onGreen}}>{over?"More than you have":"Add your salary to begin"}</div>}</div>
       <PeriodDots start={a.now.start} end={a.now.end} today={a.today}/></div></section>
     {a.pay>0 && <WeekCard a={a}/>}
-    {a.bills.length>0 && <button type="button" onClick={()=>a.goTo("spending","bills")} style={{width:"100%",borderTop:`1px solid ${C.line}`,borderBottom:`1px solid ${C.line}`,minHeight:64,...ROW,textAlign:"left"}}>
-      <span style={{minWidth:0,overflowWrap:"anywhere"}}><span style={{display:"block",fontWeight:500}}>{next?`${fmt(sumAmt(unpaid))} set aside for bills`:"All bills are paid"}</span><span style={{display:"block",fontSize:14,color:C.grey}}>{next?(next.due<a.today?`${next.name} was due ${dayLong(next.due)}`:`Next is ${next.name}, ${next.due===a.today?"today":dayLong(next.due)}`):`${fmt(sumAmt(a.bills))} this pay period`}</span></span>
+    {a.billsNow.length>0 && <button type="button" onClick={()=>a.goTo("spending","bills")} style={{width:"100%",borderTop:`1px solid ${C.line}`,borderBottom:`1px solid ${C.line}`,minHeight:64,...ROW,textAlign:"left"}}>
+      <span style={{minWidth:0,overflowWrap:"anywhere"}}><span style={{display:"block",fontWeight:500}}>{next?`${fmt(sumAmt(unpaid))} set aside for bills`:"All bills are paid"}</span><span style={{display:"block",fontSize:14,color:C.grey}}>{next?(next.due<a.today?`${next.name} was due ${dayLong(next.due)}`:`Next is ${next.name}, ${next.due===a.today?"today":dayLong(next.due)}`):`${fmt(a.nowPaid)} this pay period`}</span></span>
       <span style={{color:C.green}}><Icon name="right" w={1.8}/></span></button>}
     {setup && <section><div style={{...ROW,marginBottom:8}}><H2>Set it up</H2><LinkBtn onClick={a.hideSetupNow}>Hide</LinkBtn></div>{steps.map(s=><Step key={s.title} {...s} onClick={s.go}/>)}</section>}
     {(a.spending.length>0||!setup) && <section><div style={{...ROW,marginBottom:10}}><H2>This period</H2><AddBtn dark label="Add an expense" onClick={()=>a.open("add")}/></div>
       <Card style={{padding:"18px 20px 16px"}}>
-        <div style={{...ROW,alignItems:"baseline",flexWrap:"wrap",gap:"2px 12px"}}><span><span style={{fontSize:26,fontWeight:500,color:C.plum}}>{fmt(a.nowSpent)}</span>{a.free>0&&<span style={{fontSize:15,color:C.grey}}> of {fmtBig(a.free)}</span>}</span>
-          <span style={{fontSize:15,fontWeight:500,color:over?C.red:diff>0?C.text:C.green}}>{over?`${fmt(-v)} over`:before.length===0?"":diff===0?"Same as last time":`${fmtBig(Math.abs(diff))} ${diff<0?"less":"more"} than last time`}</span></div>
+        <div style={{...ROW,alignItems:"baseline",flexWrap:"wrap",gap:"2px 12px"}}><span><span style={{fontSize:26,fontWeight:500,color:C.plum}}>{fmt(a.nowSpent+a.nowPaid)}</span><span style={{fontSize:15,color:C.grey}}> spent</span></span></div>
+        {a.billsNow.length>0 && <div style={{fontSize:15,marginTop:2}}>{a.billsNow.some(b=>b.paid)?`${fmt(a.nowPaid)} on bills, ${fmt(a.nowSpent)} on everything else`:"No bills ticked yet"}</div>}
+        <div style={{...ROW,flexWrap:"wrap",gap:"0 12px",fontSize:14,color:C.grey,marginTop:14}}><span>Per day{a.billsNow.length>0&&", without bills"}</span>{before.length>0&&<span style={{fontWeight:500,color:diff>0?C.text:C.green}}>{diff===0?"Same as last time":`${fmtBig(Math.abs(diff))} ${diff<0?"less":"more"} than last time`}</span>}</div>
         <DayChart start={a.now.start} today={a.today} items={a.nowItems.filter(isExpense)}/></Card></section>}
     {goal && <section><div style={{...ROW,minHeight:44}}><H2 style={{minWidth:0,overflowWrap:"anywhere"}}>{goal.name}</H2><LinkBtn onClick={()=>a.goTo("savings")}>All goals</LinkBtn></div><GoalLine g={goal}/></section>}
   </>;
@@ -779,12 +811,13 @@ const Empty = ({title,children,button,onClick}) => <section style={{flex:1,...CO
   <H2 size={36}>{title}</H2><p style={{margin:"0 0 10px",fontSize:17,textWrap:"balance"}}>{children}</p><Btn style={{padding:"0 28px"}} onClick={onClick}>{button}</Btn></section>;
 
 function SpendingPage({a}) {
-  if (a.spending.length===0 && a.bills.length===0) return <Empty title="Nothing spent yet" button="Add an expense" onClick={()=>a.open("add")}>Add what you buy as you go. Even a coffee counts.</Empty>;
-  const p = a.period(a.viewDay||a.today), now = p.start===a.now.start, items = a.itemsIn(p), exp = items.filter(isExpense), spent = sumAmt(exp);
-  const cats = {}; exp.forEach(x=>{cats[x.category]=round2((cats[x.category]||0)+x.amount);});
+  if (a.spending.length===0 && a.billsNow.length===0) return <Empty title="Nothing spent yet" button="Add an expense" onClick={()=>a.open("add")}>Add what you buy as you go. Even a coffee counts.</Empty>;
+  const p = a.period(a.viewDay||a.today), now = p.start===a.now.start, items = a.itemsIn(p), exp = items.filter(isExpense), paid = a.billsIn(p), spent = sumAmt([...exp,...paid]);
+  const cats = {}; exp.forEach(x=>{const k=groupOf(x); cats[k]=round2((cats[k]||0)+x.amount);});
+  if (sumAmt(paid)>0) cats[BILL] = sumAmt(paid);
   const list = Object.entries(cats).sort((x,y)=>y[1]-x[1]), top = Math.max(...list.map(x=>x[1]),0.01);
   const saved = sumAmt(items.filter(x=>x.type===TRANSFER)), inv = sumAmt(items.filter(x=>x.type===INVEST));
-  const paid = a.bills.filter(b=>isObj(b.paid)&&b.paid[p.key]), older = a.oldest && a.oldest<p.start;
+  const older = a.oldest && a.oldest<p.start;
   const arrow = {height:48,display:"flex",alignItems:"center",justifyContent:"center"};
   const v = a.available;
   return <>
@@ -795,16 +828,15 @@ function SpendingPage({a}) {
       <div style={{textAlign:"center",marginTop:18}}><Big size={fit(fmt(spent),72,330)} color={C.plum}>{fmt(spent)}</Big>
         <div style={{color:C.grey}}>{!now?"spent in this pay period":v<0?<>spent, <span style={{color:C.red,fontWeight:500}}>{fmt(-v)} more than you have</span></>:`spent, and ${fmt(v)} still available`}</div></div></section>
     {list.length>0 && <Card style={{padding:"18px 20px 20px",...COL(14)}}><h2 style={{margin:0,fontSize:17,fontWeight:500}}>Where it went</h2>
-      {list.map(([c,n])=><button type="button" key={c} onClick={()=>a.open("all",{day:p.start,group:"c:"+c})} style={{display:"block",width:"100%",minHeight:44,textAlign:"left"}}><div style={{...ROW,marginBottom:6}}><span style={{minWidth:0,overflowWrap:"anywhere",textDecoration:"underline",textDecorationThickness:1,textDecorationColor:"#B9A38F",textUnderlineOffset:5}}>{c}</span><span style={{flex:"none"}}><span style={{fontWeight:500}}>{fmt(n)}</span> <span style={{fontSize:14,color:C.grey}}>{Math.round(n/spent*100)}%</span></span></div>
-        <Bar pct={n/top*100} label={`${c}, ${Math.round(n/spent*100)}% of spending`}/></button>)}</Card>}
-    {(saved>0||inv>0||(!now&&paid.length>0)) && <section><H2 style={{marginBottom:10}}>{now?"Paid to yourself":"Also paid"}</H2><div>
-      {!now&&paid.length>0&&<Row title="Bills" sub={plural(paid.length,"bill","bills")+" ticked as paid"} value={fmt(sumAmt(paid))} last={!saved&&!inv}/>}
+      {list.map(([k,n])=>{ const c = k===BILL?"Bills":k.slice(2); return <button type="button" key={k} onClick={()=>a.open("all",{day:p.start,group:k})} style={{display:"block",width:"100%",minHeight:44,textAlign:"left"}}><div style={{...ROW,marginBottom:6}}><span style={{minWidth:0,overflowWrap:"anywhere",textDecoration:"underline",textDecorationThickness:1,textDecorationColor:"#B9A38F",textUnderlineOffset:5}}>{c}</span><span style={{flex:"none"}}><span style={{fontWeight:500}}>{fmt(n)}</span> <span style={{fontSize:14,color:C.grey}}>{Math.round(n/spent*100)}%</span></span></div>
+        <Bar pct={n/top*100} label={`${c}, ${Math.round(n/spent*100)}% of spending`}/></button>; })}</Card>}
+    {(saved>0||inv>0) && <section><H2 style={{marginBottom:10}}>Paid to yourself</H2><div>
       {saved>0&&<Row title="Moved to savings" value={fmt(saved)} last={!inv}/>}{inv>0&&<Row title="Invested" value={fmt(inv)} last/>}</div></section>}
     {now && <section id="bills" style={{scrollMarginTop:70}}><div style={{...ROW,minHeight:44}}><H2>Bills</H2>{a.bills.length>0&&<LinkBtn onClick={()=>a.open("bills")}><Icon name="sliders" size={18} w={1.8}/>Manage</LinkBtn>}</div>
-      {a.bills.length===0 ? <Btn kind="line" style={{width:"100%"}} onClick={()=>a.open("bill",{})}><Icon name="plus" size={18} w={2}/>Add a bill</Btn> :
-      <div>{a.dueBills.map((b,i)=><button type="button" key={b.id} role="checkbox" aria-checked={!!b.paid} aria-label={`${b.name}, ${fmt(b.amount)}, paid`} onClick={()=>a.toggleBill(b)} style={{width:"100%",boxSizing:"border-box",textAlign:"left",borderTop:`1px solid ${C.line}`,borderBottom:i===a.dueBills.length-1?`1px solid ${C.line}`:0,minHeight:54,padding:"4px 0",display:"flex",alignItems:"center",gap:20}}>
-        <Tick on={!!b.paid}/><span style={{flex:1,minWidth:0,overflowWrap:"anywhere"}}><span style={{fontWeight:500}}>{b.name}</span> <span style={{fontSize:14,color:!b.paid&&b.due<a.today?C.red:C.grey}}>{b.paid?`paid ${relDay(b.paid,a.today)}`:b.due<a.today?`was due ${shortDay(b.due)}`:b.due===a.today?"due today":`due ${shortDay(b.due)}`}</span></span><span style={{fontSize:17}}>{fmt(b.amount)}</span></button>)}</div>}</section>}
-    <section><div style={{...ROW,minHeight:44}}><H2>{now?"Latest":"All spending"}</H2>{items.length>3&&<LinkBtn onClick={()=>a.open("all",{day:p.start})}>See all</LinkBtn>}</div>
+      {a.billsNow.length===0 ? <Btn kind="line" style={{width:"100%"}} onClick={()=>a.open("bill",{})}><Icon name="plus" size={18} w={2}/>Add a bill</Btn> :
+      <div>{a.billsNow.map((b,i)=><button type="button" key={b.id} aria-label={`${b.name}, ${fmt(b.amount)}, ${b.paid?"paid":"not paid yet"}`} onClick={()=>a.tapBill(b)} style={{width:"100%",boxSizing:"border-box",textAlign:"left",borderTop:`1px solid ${C.line}`,borderBottom:i===a.billsNow.length-1?`1px solid ${C.line}`:0,minHeight:54,padding:"4px 0",display:"flex",alignItems:"center",gap:20}}>
+        <Tick on={!!b.paid}/><span style={{flex:1,minWidth:0,overflowWrap:"anywhere"}}><span style={{fontWeight:500}}>{b.name}</span> <span style={{fontSize:14,color:!b.paid&&b.due<a.today?C.red:C.grey}}>{b.paid?`paid ${relDay(b.paid,a.today)}`:b.due<a.today?`was due ${shortDay(b.due)}`:b.due===a.today?"due today":`due ${shortDay(b.due)}`}</span></span><span style={{fontSize:17,flex:"none"}}>{(b.varies&&!b.paid?"about ":"")+fmt(b.amount)}</span></button>)}</div>}</section>}
+    <section><div style={{...ROW,minHeight:44}}><H2>{now?"Latest":"All spending"}</H2>{(items.length>3||(paid.length>0&&items.length>0))&&<LinkBtn onClick={()=>a.open("all",{day:p.start})}>See all</LinkBtn>}</div>
       <TxList a={a} inline items={items.slice(0,3)}/></section>
   </>;
 }
@@ -816,7 +848,7 @@ function BudgetPage({a}) {
     <section style={{...ROW,alignItems:"baseline"}}><span style={{fontSize:17,color:C.grey}}>Salary</span><Big size={fit(fmt(a.pay),46,250)}>{fmt(a.pay)}</Big></section>
     {!near && <button type="button" onClick={()=>a.open("budget")} style={{width:"100%",boxSizing:"border-box",background:C.stone,borderRadius:24,padding:"12px 16px 12px 20px",minHeight:64,...ROW,textAlign:"left"}}>
       <span style={{minWidth:0}}><span style={{display:"block",fontWeight:500,color:left<0?C.red:C.text}}>{left<0?`${fmt(Math.round(-left))} more than your salary`:`${fmt(Math.round(left))} left to plan`}</span><span style={{display:"block",fontSize:14,color:C.grey}}>{left<0?"Make a bucket smaller":"Give it to a bucket"}</span></span><span style={{color:C.green}}><Icon name="right" w={1.8}/></span></button>}
-    <section>{a.budget.map(b=>{ const plan=bucketEuros(b,a.pay), used=bucketUsed(b,a.nowItems,a.bills), rest=round2(plan-used), spend=b.kind==="spending", over=spend&&rest<0;
+    <section>{a.budget.map(b=>{ const plan=bucketEuros(b,a.pay), used=bucketUsed(b,a.nowItems,a.billsNow), rest=round2(plan-used), spend=b.kind==="spending", over=spend&&rest<0;
       return <div key={b.id} style={{borderTop:`1px solid ${C.line}`,padding:"14px 0 16px"}}><div style={{...ROW,alignItems:"baseline"}}><span style={{...SERIF,fontStyle:"italic",fontSize:25,lineHeight:1.1,minWidth:0,overflowWrap:"anywhere"}}>{b.label}</span><span style={{flex:"none"}}><span style={{fontSize:18,fontWeight:500}}>{fmt(Math.round(plan))}</span> <span style={{fontSize:14,color:C.grey}}>{Math.round(bucketPct(b,a.pay))}%</span></span></div>
         <div style={{margin:"9px 0 7px"}}><Bar pct={plan>0?used/plan*100:used>0?100:0} color={over?C.red:spend?C.plum:C.green} label={`${b.label}, ${fmt(used)} of ${fmt(plan)} used`}/></div>
         <div style={{...ROW,fontSize:14}}><span style={{color:C.grey}}>{spend?(b.cats.length?`${fmt(used)} used`:"No categories yet"):used>0?`${fmt(used)} ${b.kind==="savings"?"moved":"invested"}`:b.kind==="savings"?"Fills when you move money":"Fills when you invest"}</span>
@@ -898,7 +930,7 @@ function App() {
   const [restoreError, setRestoreError] = useState("");
   const [canUndo,      setCanUndo]      = useState(()=>storageRead(K_UNDO)!=null);
   const [today,        setToday]        = useState(todayLocalISO);
-  const fileRef = useRef(null), toastRef = useRef(null), stored = useRef({}), scrollRef = useRef(null);
+  const fileRef = useRef(null), toastRef = useRef(null), stored = useRef({}), scrollRef = useRef(null), tapRef = useRef(0);
 
   const say = msg => { setToast(msg); clearTimeout(toastRef.current); toastRef.current=setTimeout(()=>setToast(""),2600); };
   const open  = (name,props={}) => { setRestoreError(""); setWins(x=>[...x,{name,key:newId(),...props}]); };
@@ -998,7 +1030,7 @@ function App() {
     if (error) { setRestoreError(error); return; }
     const d = backup.data;
     open("ask",{title:"Restore this backup?",yes:"Restore",no:"Cancel",red:false,onYes:()=>doRestore(backup),
-      text:`From ${isDate(backup.date)?localDate(backup.date).toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric"}):"an unknown date"}: ${plural(d.spending.length,"entry","entries")} in spending and savings, ${plural(d.goals.length,"goal","goals")}, ${plural(d.wishlist.length,"wish","wishes")} and ${plural(d.recurring.length,"bill","bills")}. It replaces everything in the app now.${problem?"":" You can undo it afterwards in Settings."}`});
+      text:`From ${isDate(backup.date)?localDate(backup.date).toLocaleDateString("en-GB",{day:"numeric",month:"long",year:"numeric"}):"an unknown date"}: ${plural(d.spending.length,"entry","entries")} in spending and savings, ${plural(d.goals.length,"goal","goals")}, ${plural(d.wishlist.length,"wish","wishes")} and ${plural(d.recurring.filter(r=>!r.ended).length,"bill","bills")}. It replaces everything in the app now.${problem?"":" You can undo it afterwards in Settings."}`});
   }
   function doRestore(backup) {
     // Keep what is here now, so a restore can be undone
@@ -1033,7 +1065,12 @@ function App() {
   const itemsIn = p => spending.filter(x=>isDate(x.date)&&x.date>=p.start&&x.date<p.end).sort((x,y)=>x.date<y.date?1:x.date>y.date?-1:(Number(y.id)||0)-(Number(x.id)||0));
   const nowItems = itemsIn(now);
   const daysLeft = Math.max(1,daysFrom(today,now.end));
-  const free      = round2(pay-sumAmt(bills));             // salary after bills
+  // This period's bills: what was really paid when ticked, otherwise the usual amount.
+  // A deleted bill stays for as long as something was paid for it in this period.
+  const billsNow  = bills.map(b=>{ const p=paidFor(b,now.key); return {...b,amount:p?p.amount:b.amount,paid:p?p.date:null,due:billDue(b,now,paydayDay)}; }).filter(b=>b.paid||!b.ended)
+    .sort((x,y)=>!!x.paid-!!y.paid||(x.due<y.due?-1:x.due>y.due?1:0));
+  const billsIn   = p => bills.map(b=>({b,q:paidFor(b,p.key)})).filter(x=>x.q).map(({b,q})=>({id:"bill-"+b.id,billId:b.id,key:p.key,type:BILL,name:b.name,category:b.category,amount:q.amount,date:q.date}));
+  const free      = round2(pay-sumAmt(billsNow));          // salary after bills
   const available = round2(free-sumAmt(nowItems));         // minus spending, savings and investments
   const week      = weekMoney(nowItems, free, now, today);
   const rate = workHours>0 ? pay/workHours : 0;
@@ -1043,11 +1080,11 @@ function App() {
   const moveGoals = changes => setGoals(gs=>gs.map(g=>{ const d=changes.filter(c=>c[0]!=null&&c[0]!==""&&String(c[0])===String(g.id)).reduce((s,c)=>s+c[1],0); return d ? {...g,current:Math.max(0,round2(g.current+d))} : g; }));
 
   const a = {
-    pay,setPay,workHours,setWorkHours,paydayDay,setPaydayDay,cats,goals,wishlist,spending,bills,budget,setBudget,
+    pay,setPay,workHours,setWorkHours,paydayDay,setPaydayDay,cats,goals,wishlist,spending,bills:bills.filter(b=>!b.ended),allBills:bills,billsNow,billsIn,nowPaid:sumAmt(billsIn(now)),budget,setBudget,
+    entriesIn:p=>[...itemsIn(p),...billsIn(p)].sort((x,y)=>x.date<y.date?1:x.date>y.date?-1:0),
     today,period,now,itemsIn,nowItems,nowSpent:sumAmt(nowItems.filter(isExpense)),daysLeft,free,available,week,weekWith:x=>weekMoney([...nowItems,x],free,now,today),rate,saveFailed,
     hours:n=>{ const h=Math.round(n/rate*10)/10; return h===1?"1 hour":`${h<0.1?"under 0.1":h.toLocaleString("en")} hours`; },
     hasData:spending.length+goals.length+wishlist.length+bills.length>0, oldest:spending.reduce((m,x)=>isDate(x.date)&&(!m||x.date<m)?x.date:m,null),
-    dueBills:bills.map(b=>({...b,due:billDue(b,now,paydayDay),paid:isObj(b.paid)&&b.paid[now.key]||null})).sort((x,y)=>!!x.paid-!!y.paid||(x.due<y.due?-1:x.due>y.due?1:0)),
     lastBackup,backupAge,backupText:backupAge===null?"never":backupAge===0?"today":backupAge===1?"yesterday":dayLong(lastBackup),
     hideSetup,hideSetupNow:()=>{setHideSetup(true);storageSet(K_CHECKLIST,true);},
     viewDay,setViewDay,open,close,say,backUp,restoreError,canUndo,undoRestore,eraseAll,pickFile:()=>{setRestoreError("");fileRef.current.click();},
@@ -1057,8 +1094,16 @@ function App() {
     editTx:(old,x)=>{ setSpending(s=>s.map(y=>y.id===old.id?{...y,...x}:y)); if (!isExpense(old)) moveGoals([[old.goalId,-old.amount],[x.goalId,x.amount]]); },
     deleteTx:x=>{ setSpending(s=>s.filter(y=>y.id!==x.id)); if (!isExpense(x)) moveGoals([[x.goalId,-x.amount]]); },
     saveBill:(old,x)=>setBills(b=>old?b.map(y=>y.id===old.id?{...y,...x}:y):[...b,{id:newId(),...x}]),
-    deleteBill:x=>setBills(b=>b.filter(y=>y.id!==x.id)),
-    toggleBill:x=>setBills(b=>b.map(y=>{ if (y.id!==x.id) return y; const paid={...(isObj(y.paid)?y.paid:{})}; if (paid[now.key]) delete paid[now.key]; else paid[now.key]=today; return {...y,paid}; })),
+    // Payments that were made stay in the history
+    deleteBill:x=>setBills(b=>b.filter(y=>y.id!==x.id||(isObj(y.paid)&&Object.keys(y.paid).length)).map(y=>y.id===x.id?{...y,ended:true}:y)),
+    // A fixed bill is ticked and unticked with one tap. A changing bill, or one that was
+    // paid at another price, opens its window so no amount is lost by accident.
+    tapBill:x=>{ const t=Date.now(); if (t-tapRef.current<500) return; tapRef.current=t; // ticked bills move down, so a double tap would hit the next one
+      const bill=bills.find(y=>y.id===x.id), was=paidFor(bill,now.key);
+      if (bill.varies || bill.ended || (was&&was.amount!==round2(bill.amount))) return open("pay",{id:x.id,key0:now.key});
+      if (was) a.unpayBill(bill,now.key); else { a.payBill(bill,now.key,round2(bill.amount)); say(`${bill.name} is paid`); } },
+    payBill:(x,key,amount)=>setBills(b=>b.map(y=>y.id===x.id?{...y,paid:{...y.paid,[key]:paidFor(y,key)?.date||today},paidAmount:{...y.paidAmount,[key]:amount}}:y)),
+    unpayBill:(x,key)=>setBills(b=>b.map(y=>{ if (y.id!==x.id) return y; const {[key]:_,...paid}=y.paid, {[key]:__,...paidAmount}=y.paidAmount||{}; return {...y,paid,paidAmount}; }).filter(y=>!y.ended||Object.keys(y.paid).length)),
     saveGoal:(old,x)=>setGoals(g=>old?g.map(y=>y.id===old.id?{...y,...x}:y):[...g,{id:newId(),...x}]),
     deleteGoal:x=>setGoals(g=>g.filter(y=>y.id!==x.id)),
     addWish:x=>setWishlist(w=>[...w,{id:newId(),...x,quizScore:null,savedAnswers:{}}]),
